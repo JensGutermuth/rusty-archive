@@ -1,15 +1,29 @@
 use crate::file_check::FileCheckResult;
 use crate::file_info::FileInfo;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::fs::{self, File, remove_file};
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
-use time::OffsetDateTime;
-use time_tz::ToTimezone;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use time::{OffsetDateTime, UtcOffset};
 use walkdir::WalkDir;
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+static TIMESTAMP_FORMAT: LazyLock<time::format_description::OwnedFormatItem> =
+    LazyLock::new(|| {
+        time::format_description::parse_owned::<2>("[year][month][day] [hour][minute][second]")
+            .expect("valid static timestamp format")
+    });
+
+#[derive(Debug, Clone)]
+pub struct LoadedState {
+    pub path: PathBuf,
+    pub files: HashMap<PathBuf, FileInfo>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StateFileFormat {
@@ -37,7 +51,90 @@ impl StateFileFormat {
     }
 }
 
-pub fn read_state(state_dir: &Path) -> Result<HashMap<PathBuf, FileInfo>> {
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+struct LazyReportWriter {
+    tmp_path: PathBuf,
+    final_path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    guard: TempFileGuard,
+}
+
+impl LazyReportWriter {
+    fn new(tmp_path: PathBuf, final_path: PathBuf) -> Self {
+        Self {
+            guard: TempFileGuard::new(tmp_path.clone()),
+            tmp_path,
+            final_path,
+            writer: None,
+        }
+    }
+
+    fn write_entry(&mut self, fi: &FileInfo) -> Result<()> {
+        if self.writer.is_none() {
+            let file = File::options()
+                .write(true)
+                .create_new(true)
+                .open(&self.tmp_path)
+                .with_context(|| {
+                    format!("Failed to create temporary report file {:?}", self.tmp_path)
+                })?;
+            self.writer = Some(BufWriter::with_capacity(1024 * 1024, file));
+        }
+        if let Some(writer) = &mut self.writer {
+            fi.write(writer)
+                .with_context(|| format!("Failed to write report entry to {:?}", self.tmp_path))?;
+        }
+        Ok(())
+    }
+
+    fn finish_and_publish(mut self) -> Result<()> {
+        let Some(writer) = self.writer.take() else {
+            self.guard.disarm();
+            return Ok(());
+        };
+        let file = writer
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)
+            .with_context(|| {
+                format!("Failed to flush temporary report file {:?}", self.tmp_path)
+            })?;
+        file.sync_all()
+            .with_context(|| format!("Failed to sync temporary report file {:?}", self.tmp_path))?;
+        drop(file);
+        publish_no_overwrite(&self.tmp_path, &self.final_path)?;
+        self.guard.disarm();
+        Ok(())
+    }
+}
+
+/// Captures the local UTC offset, falling back to UTC if unavailable.
+///
+/// Must be called before spawning worker threads on platforms where looking up
+/// the system timezone is not thread-safe.
+pub fn local_utc_offset() -> UtcOffset {
+    UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC)
+}
+
+pub fn read_state(state_dir: &Path) -> Result<Option<LoadedState>> {
     let entries = WalkDir::new(state_dir)
         .max_depth(1)
         .sort_by_file_name()
@@ -57,27 +154,44 @@ pub fn read_state(state_dir: &Path) -> Result<HashMap<PathBuf, FileInfo>> {
     });
 
     if let Some((path, format)) = state_file {
-        read_state_file(&path, format)
-            .with_context(|| format!("Failed to read state from {:?}", path))
+        let files = read_state_file(&path, format)
+            .with_context(|| format!("Failed to read state from {:?}", path))?;
+        Ok(Some(LoadedState { path, files }))
     } else {
-        println!("no previous state found in {:?}", state_dir);
-        Ok(HashMap::new())
+        Ok(None)
     }
 }
 
 fn read_state_file(path: &Path, format: StateFileFormat) -> Result<HashMap<PathBuf, FileInfo>> {
     let file = File::open(path)?;
+    let estimated_entries = file
+        .metadata()
+        .ok()
+        .map(|m| {
+            let bytes_per_entry = match format {
+                StateFileFormat::Plain => 180,
+                StateFileFormat::Zstd => 70,
+            };
+            usize::try_from(m.len() / bytes_per_entry)
+                .unwrap_or(1_000_000)
+                .min(1_000_000)
+        })
+        .unwrap_or(0);
+
     match format {
-        StateFileFormat::Plain => parse_state_reader(BufReader::new(file)),
+        StateFileFormat::Plain => parse_state_reader(BufReader::new(file), estimated_entries),
         StateFileFormat::Zstd => {
             let decoder = zstd::stream::read::Decoder::new(file)?;
-            parse_state_reader(BufReader::new(decoder))
+            parse_state_reader(BufReader::new(decoder), estimated_entries)
         }
     }
 }
 
-fn parse_state_reader<R: BufRead>(mut reader: R) -> Result<HashMap<PathBuf, FileInfo>> {
-    let mut states = HashMap::new();
+fn parse_state_reader<R: BufRead>(
+    mut reader: R,
+    capacity: usize,
+) -> Result<HashMap<PathBuf, FileInfo>> {
+    let mut states = HashMap::with_capacity(capacity);
     let mut line = String::new();
     loop {
         line.clear();
@@ -98,8 +212,13 @@ fn parse_state_reader<R: BufRead>(mut reader: R) -> Result<HashMap<PathBuf, File
 }
 
 fn ensure_no_state_collision(state_dir: &Path, timestamp: &str) -> Result<(), io::Error> {
-    for format in [StateFileFormat::Plain, StateFileFormat::Zstd] {
-        let path = state_dir.join(format!("{timestamp}.{}", format.extension()));
+    for ext in [
+        StateFileFormat::Plain.extension(),
+        StateFileFormat::Zstd.extension(),
+        "modified",
+        "missing",
+    ] {
+        let path = state_dir.join(format!("{timestamp}.{ext}"));
         match fs::symlink_metadata(&path) {
             Ok(_) => {
                 return Err(io::Error::new(
@@ -114,85 +233,180 @@ fn ensure_no_state_collision(state_dir: &Path, timestamp: &str) -> Result<(), io
     Ok(())
 }
 
+fn next_available_timestamp_stem(state_dir: &Path, base_timestamp: &str) -> Result<String> {
+    match ensure_no_state_collision(state_dir, base_timestamp) {
+        Ok(()) => return Ok(base_timestamp.to_string()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("Failed to check existing state files in {:?}", state_dir)
+            });
+        }
+    }
+
+    for suffix in 1..=99 {
+        let candidate = format!("{base_timestamp}_{suffix:02}");
+        match ensure_no_state_collision(state_dir, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("Failed to check existing state files in {:?}", state_dir)
+                });
+            }
+        }
+    }
+
+    bail!(
+        "Too many state files already exist in {:?} for timestamp {}",
+        state_dir,
+        base_timestamp
+    );
+}
+
+fn publish_no_overwrite(tmp_path: &Path, final_path: &Path) -> Result<()> {
+    match fs::hard_link(tmp_path, final_path) {
+        Ok(()) => {
+            fs::remove_file(tmp_path)
+                .with_context(|| format!("Failed to remove temporary file {:?}", tmp_path))?;
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err)
+            .with_context(|| format!("Refusing to overwrite existing state file {:?}", final_path)),
+        Err(_) => {
+            match fs::symlink_metadata(final_path) {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("state file {:?} already exists", final_path),
+                    ))
+                    .with_context(|| format!("Refusing to overwrite {:?}", final_path));
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("Failed to inspect destination path {:?}", final_path)
+                    });
+                }
+            }
+            fs::rename(tmp_path, final_path).with_context(|| {
+                format!(
+                    "Failed to move temporary file {:?} to {:?}",
+                    tmp_path, final_path
+                )
+            })
+        }
+    }
+}
+
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
 pub fn write_state<'a>(
     state_dir: &Path,
     checked_files: impl Iterator<Item = &'a FileCheckResult>,
-) -> Result<(), io::Error> {
-    let system_tz = time_tz::system::get_timezone().expect("Failed to find system timezone");
-    let now = OffsetDateTime::now_utc().to_timezone(system_tz);
-    let format =
-        time::format_description::parse_borrowed::<3>("[year][month][day] [hour][minute][second]")
-            .unwrap();
-    let timestamp = now.format(&format).unwrap();
-    write_state_with_timestamp(state_dir, &timestamp, checked_files)
+    utc_offset: UtcOffset,
+) -> Result<()> {
+    let now = OffsetDateTime::now_utc().to_offset(utc_offset);
+    let base_timestamp = now
+        .format(&*TIMESTAMP_FORMAT)
+        .context("Failed to format state timestamp")?;
+    let stem = next_available_timestamp_stem(state_dir, &base_timestamp)?;
+    write_state_with_timestamp(state_dir, &stem, checked_files)
 }
 
 fn write_state_with_timestamp<'a>(
     state_dir: &Path,
     timestamp: &str,
     checked_files: impl Iterator<Item = &'a FileCheckResult>,
-) -> Result<(), io::Error> {
-    ensure_no_state_collision(state_dir, timestamp)?;
+) -> Result<()> {
+    ensure_no_state_collision(state_dir, timestamp).with_context(|| {
+        format!(
+            "State collision in {:?} for timestamp {}",
+            state_dir, timestamp
+        )
+    })?;
+
+    let tmp_id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
 
     let state_path = state_dir.join(format!("{timestamp}.{}", StateFileFormat::Zstd.extension()));
+    let state_tmp_path = state_dir.join(format!("{timestamp}.state.zstd.{pid}.{tmp_id}.tmp"));
     let modified_path = state_dir.join(format!("{timestamp}.modified"));
+    let modified_tmp_path = state_dir.join(format!("{timestamp}.modified.{pid}.{tmp_id}.tmp"));
     let missing_path = state_dir.join(format!("{timestamp}.missing"));
+    let missing_tmp_path = state_dir.join(format!("{timestamp}.missing.{pid}.{tmp_id}.tmp"));
 
+    let mut state_guard = TempFileGuard::new(state_tmp_path.clone());
     let state_file = File::options()
         .write(true)
         .create_new(true)
-        .open(&state_path)?;
+        .open(&state_tmp_path)
+        .with_context(|| format!("Failed to create temporary state file {:?}", state_tmp_path))?;
     let state_encoder =
-        zstd::stream::write::Encoder::new(state_file, zstd::DEFAULT_COMPRESSION_LEVEL)?;
+        zstd::stream::write::Encoder::new(state_file, zstd::DEFAULT_COMPRESSION_LEVEL)
+            .with_context(|| {
+                format!("Failed to initialize zstd encoder for {:?}", state_tmp_path)
+            })?;
     let mut state_f = BufWriter::with_capacity(1024 * 1024, state_encoder);
-    let mut modified_f = BufWriter::with_capacity(
-        1024 * 1024,
-        File::options()
-            .write(true)
-            .create_new(true)
-            .open(&modified_path)?,
-    );
-    let mut missing_f = BufWriter::with_capacity(
-        1024 * 1024,
-        File::options()
-            .write(true)
-            .create_new(true)
-            .open(&missing_path)?,
-    );
 
-    let mut modified_files = 0;
-    let mut missing_files = 0;
+    let mut modified_writer = LazyReportWriter::new(modified_tmp_path, modified_path);
+    let mut missing_writer = LazyReportWriter::new(missing_tmp_path, missing_path);
+
     for file in checked_files {
         match file {
-            FileCheckResult::New(fi) | FileCheckResult::Unmodifed(fi) => {
-                fi.write(&mut state_f)?;
+            FileCheckResult::New(fi) | FileCheckResult::Unmodified(fi) => {
+                fi.write(&mut state_f).with_context(|| {
+                    format!("Failed to write state entry to {:?}", state_tmp_path)
+                })?;
             }
             FileCheckResult::Modified(fi) => {
-                modified_files += 1;
-                fi.previous.write(&mut modified_f)?;
-                fi.current.write(&mut state_f)?;
+                modified_writer.write_entry(&fi.previous)?;
+                fi.current.write(&mut state_f).with_context(|| {
+                    format!("Failed to write state entry to {:?}", state_tmp_path)
+                })?;
             }
             FileCheckResult::Missing(fi) => {
-                missing_files += 1;
-                fi.write(&mut missing_f)?;
+                missing_writer.write_entry(fi)?;
+            }
+            FileCheckResult::NewUnhashed(rel) => {
+                bail!(
+                    "unexpected unhashed new entry while writing state: {:?}",
+                    rel
+                );
+            }
+            FileCheckResult::ModifiedUnhashed(fi) => {
+                bail!(
+                    "unexpected unhashed modified entry while writing state: {:?}",
+                    fi.rel_path
+                );
             }
         }
     }
+
     let state_encoder = state_f
         .into_inner()
-        .map_err(io::IntoInnerError::into_error)?;
-    let state_file = state_encoder.finish()?;
+        .map_err(io::IntoInnerError::into_error)
+        .with_context(|| format!("Failed to flush temporary state file {:?}", state_tmp_path))?;
+    let state_file = state_encoder
+        .finish()
+        .with_context(|| format!("Failed to finish zstd stream for {:?}", state_tmp_path))?;
+    state_file
+        .sync_all()
+        .with_context(|| format!("Failed to sync temporary state file {:?}", state_tmp_path))?;
     drop(state_file);
-    modified_f.flush()?;
-    missing_f.flush()?;
-    drop(modified_f);
-    drop(missing_f);
-    if modified_files == 0 {
-        remove_file(&modified_path)?;
-    }
-    if missing_files == 0 {
-        remove_file(&missing_path)?;
-    }
+
+    modified_writer.finish_and_publish()?;
+    missing_writer.finish_and_publish()?;
+    publish_no_overwrite(&state_tmp_path, &state_path)?;
+    state_guard.disarm();
+    sync_dir(state_dir);
 
     Ok(())
 }
@@ -202,36 +416,10 @@ mod tests {
     use super::*;
     use crate::file_check::FileCheckResultModified;
     use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, SystemTime};
+    use tempfile::TempDir;
 
     const ZSTD_MAGIC: &[u8] = &[0x28, 0xB5, 0x2F, 0xFD];
-
-    static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir {
-        path: PathBuf,
-    }
-
-    impl TempDir {
-        fn new(prefix: &str) -> Self {
-            let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "rusty-archive-state-{}-{}-{}",
-                prefix,
-                std::process::id(),
-                id
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self { path }
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
 
     fn make_file_info(rel_path: &str, seed: u8, len: u64) -> FileInfo {
         FileInfo {
@@ -264,72 +452,74 @@ mod tests {
 
     #[test]
     fn read_state_reads_plain_state_file() {
-        let tmp = TempDir::new("plain");
+        let tmp = TempDir::new().unwrap();
         let fi_a = make_file_info("a.txt", 1, 10);
         let fi_b = make_file_info("dir/b.bin", 2, 20);
-        write_plain_state(&tmp.path, "20260101 120000.state", &[&fi_a, &fi_b]);
+        write_plain_state(tmp.path(), "20260101 120000.state", &[&fi_a, &fi_b]);
 
-        let loaded = read_state(&tmp.path).unwrap();
-        assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded.get(Path::new("a.txt")), Some(&fi_a));
-        assert_eq!(loaded.get(Path::new("dir/b.bin")), Some(&fi_b));
+        let loaded = read_state(tmp.path()).unwrap().unwrap();
+        assert_eq!(loaded.path, tmp.path().join("20260101 120000.state"));
+        assert_eq!(loaded.files.len(), 2);
+        assert_eq!(loaded.files.get(Path::new("a.txt")), Some(&fi_a));
+        assert_eq!(loaded.files.get(Path::new("dir/b.bin")), Some(&fi_b));
     }
 
     #[test]
     fn read_state_reads_zstd_state_file() {
-        let tmp = TempDir::new("zstd");
+        let tmp = TempDir::new().unwrap();
         let fi_a = make_file_info("a.txt", 3, 30);
         let fi_b = make_file_info("dir/b.bin", 4, 40);
-        write_zstd_state(&tmp.path, "20260101 120000.state.zstd", &[&fi_a, &fi_b]);
+        write_zstd_state(tmp.path(), "20260101 120000.state.zstd", &[&fi_a, &fi_b]);
 
-        let loaded = read_state(&tmp.path).unwrap();
-        assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded.get(Path::new("a.txt")), Some(&fi_a));
-        assert_eq!(loaded.get(Path::new("dir/b.bin")), Some(&fi_b));
+        let loaded = read_state(tmp.path()).unwrap().unwrap();
+        assert_eq!(loaded.path, tmp.path().join("20260101 120000.state.zstd"));
+        assert_eq!(loaded.files.len(), 2);
+        assert_eq!(loaded.files.get(Path::new("a.txt")), Some(&fi_a));
+        assert_eq!(loaded.files.get(Path::new("dir/b.bin")), Some(&fi_b));
     }
 
     #[test]
     fn read_state_prefers_newer_zstd_over_older_plain() {
-        let tmp = TempDir::new("newer-zstd");
+        let tmp = TempDir::new().unwrap();
         let fi_old = make_file_info("old.txt", 1, 10);
         let fi_new = make_file_info("new.txt", 2, 20);
-        write_plain_state(&tmp.path, "20260101 120000.state", &[&fi_old]);
-        write_zstd_state(&tmp.path, "20260102 120000.state.zstd", &[&fi_new]);
+        write_plain_state(tmp.path(), "20260101 120000.state", &[&fi_old]);
+        write_zstd_state(tmp.path(), "20260102 120000.state.zstd", &[&fi_new]);
 
-        let loaded = read_state(&tmp.path).unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded.get(Path::new("new.txt")), Some(&fi_new));
+        let loaded = read_state(tmp.path()).unwrap().unwrap();
+        assert_eq!(loaded.files.len(), 1);
+        assert_eq!(loaded.files.get(Path::new("new.txt")), Some(&fi_new));
     }
 
     #[test]
     fn read_state_prefers_newer_plain_over_older_zstd() {
-        let tmp = TempDir::new("newer-plain");
+        let tmp = TempDir::new().unwrap();
         let fi_old = make_file_info("old.txt", 1, 10);
         let fi_new = make_file_info("new.txt", 2, 20);
-        write_zstd_state(&tmp.path, "20260101 120000.state.zstd", &[&fi_old]);
-        write_plain_state(&tmp.path, "20260102 120000.state", &[&fi_new]);
+        write_zstd_state(tmp.path(), "20260101 120000.state.zstd", &[&fi_old]);
+        write_plain_state(tmp.path(), "20260102 120000.state", &[&fi_new]);
 
-        let loaded = read_state(&tmp.path).unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded.get(Path::new("new.txt")), Some(&fi_new));
+        let loaded = read_state(tmp.path()).unwrap().unwrap();
+        assert_eq!(loaded.files.len(), 1);
+        assert_eq!(loaded.files.get(Path::new("new.txt")), Some(&fi_new));
     }
 
     #[test]
     fn read_state_prefers_zstd_when_same_timestamp() {
-        let tmp = TempDir::new("same-ts");
+        let tmp = TempDir::new().unwrap();
         let fi_plain = make_file_info("plain.txt", 1, 10);
         let fi_zstd = make_file_info("zstd.txt", 2, 20);
-        write_plain_state(&tmp.path, "20260102 120000.state", &[&fi_plain]);
-        write_zstd_state(&tmp.path, "20260102 120000.state.zstd", &[&fi_zstd]);
+        write_plain_state(tmp.path(), "20260102 120000.state", &[&fi_plain]);
+        write_zstd_state(tmp.path(), "20260102 120000.state.zstd", &[&fi_zstd]);
 
-        let loaded = read_state(&tmp.path).unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded.get(Path::new("zstd.txt")), Some(&fi_zstd));
+        let loaded = read_state(tmp.path()).unwrap().unwrap();
+        assert_eq!(loaded.files.len(), 1);
+        assert_eq!(loaded.files.get(Path::new("zstd.txt")), Some(&fi_zstd));
     }
 
     #[test]
     fn read_state_reads_multiframe_zstd() {
-        let tmp = TempDir::new("multiframe");
+        let tmp = TempDir::new().unwrap();
         let fi_a = make_file_info("frame1.txt", 5, 50);
         let fi_b = make_file_info("frame2.txt", 6, 60);
 
@@ -338,65 +528,67 @@ mod tests {
         let frame2 = zstd::stream::encode_all(encode_state_bytes(&[&fi_b]).as_slice(), 0).unwrap();
         combined.extend_from_slice(&frame2);
 
-        fs::write(tmp.path.join("20260101 120000.state.zstd"), combined).unwrap();
+        fs::write(tmp.path().join("20260101 120000.state.zstd"), combined).unwrap();
 
-        let loaded = read_state(&tmp.path).unwrap();
-        assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded.get(Path::new("frame1.txt")), Some(&fi_a));
-        assert_eq!(loaded.get(Path::new("frame2.txt")), Some(&fi_b));
+        let loaded = read_state(tmp.path()).unwrap().unwrap();
+        assert_eq!(loaded.files.len(), 2);
+        assert_eq!(loaded.files.get(Path::new("frame1.txt")), Some(&fi_a));
+        assert_eq!(loaded.files.get(Path::new("frame2.txt")), Some(&fi_b));
     }
 
     #[test]
     fn read_state_reads_empty_zstd_frame() {
-        let tmp = TempDir::new("empty-frame");
+        let tmp = TempDir::new().unwrap();
         let compressed = zstd::stream::encode_all(b"".as_slice(), 0).unwrap();
-        fs::write(tmp.path.join("20260101 120000.state.zstd"), compressed).unwrap();
+        fs::write(tmp.path().join("20260101 120000.state.zstd"), compressed).unwrap();
 
-        let loaded = read_state(&tmp.path).unwrap();
-        assert!(loaded.is_empty());
+        let loaded = read_state(tmp.path()).unwrap().unwrap();
+        assert!(loaded.files.is_empty());
     }
 
     #[test]
     fn read_state_ignores_non_state_files_and_directories() {
-        let tmp = TempDir::new("ignore-non-state");
+        let tmp = TempDir::new().unwrap();
         let fi_a = make_file_info("valid.txt", 7, 70);
-        write_zstd_state(&tmp.path, "20260101 120000.state.zstd", &[&fi_a]);
+        write_zstd_state(tmp.path(), "20260101 120000.state.zstd", &[&fi_a]);
 
-        fs::write(tmp.path.join("20260103 120000.missing"), b"ignored").unwrap();
-        fs::write(tmp.path.join("20260103 120000.modified"), b"ignored").unwrap();
-        fs::write(tmp.path.join("20260103 120000.zstd"), b"ignored").unwrap();
-        fs::write(tmp.path.join("20260103 120000.state.zst"), b"ignored").unwrap();
-        fs::write(tmp.path.join("20260103 120000.state.zstd.tmp"), b"ignored").unwrap();
-        fs::create_dir_all(tmp.path.join("20260104 120000.state")).unwrap();
-        fs::create_dir_all(tmp.path.join("20260104 120000.state.zstd")).unwrap();
+        fs::write(tmp.path().join("20260103 120000.missing"), b"ignored").unwrap();
+        fs::write(tmp.path().join("20260103 120000.modified"), b"ignored").unwrap();
+        fs::write(tmp.path().join("20260103 120000.zstd"), b"ignored").unwrap();
+        fs::write(tmp.path().join("20260103 120000.state.zst"), b"ignored").unwrap();
+        fs::write(
+            tmp.path().join("20260103 120000.state.zstd.tmp"),
+            b"ignored",
+        )
+        .unwrap();
+        fs::create_dir_all(tmp.path().join("20260104 120000.state")).unwrap();
+        fs::create_dir_all(tmp.path().join("20260104 120000.state.zstd")).unwrap();
 
-        let loaded = read_state(&tmp.path).unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded.get(Path::new("valid.txt")), Some(&fi_a));
+        let loaded = read_state(tmp.path()).unwrap().unwrap();
+        assert_eq!(loaded.files.len(), 1);
+        assert_eq!(loaded.files.get(Path::new("valid.txt")), Some(&fi_a));
 
-        let dir_named_like_state = tmp.path.join("archive.state.zstd");
+        let dir_named_like_state = tmp.path().join("archive.state.zstd");
         fs::create_dir_all(&dir_named_like_state).unwrap();
-        let empty = read_state(&dir_named_like_state).unwrap();
-        assert!(empty.is_empty());
+        assert!(read_state(&dir_named_like_state).unwrap().is_none());
     }
 
     #[test]
-    fn read_state_returns_empty_when_no_state_file() {
-        let tmp = TempDir::new("empty-dir");
-        let loaded = read_state(&tmp.path).unwrap();
-        assert!(loaded.is_empty());
+    fn read_state_returns_none_when_no_state_file() {
+        let tmp = TempDir::new().unwrap();
+        assert!(read_state(tmp.path()).unwrap().is_none());
     }
 
     #[test]
     fn read_state_errors_on_corrupted_zstd() {
-        let tmp = TempDir::new("corrupted-zstd");
+        let tmp = TempDir::new().unwrap();
         fs::write(
-            tmp.path.join("20260101 120000.state.zstd"),
+            tmp.path().join("20260101 120000.state.zstd"),
             b"not valid zstd data",
         )
         .unwrap();
 
-        let err = read_state(&tmp.path).unwrap_err();
+        let err = read_state(tmp.path()).unwrap_err();
         assert!(
             err.to_string().contains("Failed to read state from"),
             "unexpected error: {err:#}"
@@ -405,19 +597,19 @@ mod tests {
 
     #[test]
     fn read_state_errors_on_truncated_zstd() {
-        let tmp = TempDir::new("truncated-zstd");
+        let tmp = TempDir::new().unwrap();
         let fi_a = make_file_info("a.txt", 8, 80);
         let fi_b = make_file_info("b.txt", 9, 90);
         let compressed =
             zstd::stream::encode_all(encode_state_bytes(&[&fi_a, &fi_b]).as_slice(), 0).unwrap();
         assert!(compressed.len() > 8);
         fs::write(
-            tmp.path.join("20260101 120000.state.zstd"),
+            tmp.path().join("20260101 120000.state.zstd"),
             &compressed[..compressed.len() / 2],
         )
         .unwrap();
 
-        let err = read_state(&tmp.path).unwrap_err();
+        let err = read_state(tmp.path()).unwrap_err();
         assert!(
             err.to_string().contains("Failed to read state from"),
             "unexpected error: {err:#}"
@@ -426,10 +618,10 @@ mod tests {
 
     #[test]
     fn read_state_errors_on_zero_byte_zstd_file() {
-        let tmp = TempDir::new("zero-byte-zstd");
-        fs::write(tmp.path.join("20260101 120000.state.zstd"), b"").unwrap();
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("20260101 120000.state.zstd"), b"").unwrap();
 
-        let err = read_state(&tmp.path).unwrap_err();
+        let err = read_state(tmp.path()).unwrap_err();
         assert!(
             err.to_string().contains("Failed to read state from"),
             "unexpected error: {err:#}"
@@ -438,12 +630,12 @@ mod tests {
 
     #[test]
     fn read_state_errors_on_invalid_line_inside_zstd() {
-        let tmp = TempDir::new("invalid-line-zstd");
+        let tmp = TempDir::new().unwrap();
         let compressed =
             zstd::stream::encode_all(b"this is not a valid state line\n".as_slice(), 0).unwrap();
-        fs::write(tmp.path.join("20260101 120000.state.zstd"), compressed).unwrap();
+        fs::write(tmp.path().join("20260101 120000.state.zstd"), compressed).unwrap();
 
-        let err = read_state(&tmp.path).unwrap_err();
+        let err = read_state(tmp.path()).unwrap_err();
         assert!(
             err.to_string().contains("Failed to read state from"),
             "unexpected error: {err:#}"
@@ -452,10 +644,10 @@ mod tests {
 
     #[test]
     fn read_state_errors_on_invalid_utf8_in_plain_state() {
-        let tmp = TempDir::new("invalid-utf8");
-        fs::write(tmp.path.join("20260101 120000.state"), b"\xff\xfe\xfd\n").unwrap();
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("20260101 120000.state"), b"\xff\xfe\xfd\n").unwrap();
 
-        let err = read_state(&tmp.path).unwrap_err();
+        let err = read_state(tmp.path()).unwrap_err();
         assert!(
             err.to_string().contains("Failed to read state from"),
             "unexpected error: {err:#}"
@@ -464,65 +656,71 @@ mod tests {
 
     #[test]
     fn write_state_rejects_same_timestamp_zstd_collision() {
-        let tmp = TempDir::new("write-collision-zstd");
+        let tmp = TempDir::new().unwrap();
         let fi_old = make_file_info("old.txt", 1, 10);
         let fi_new = make_file_info("new.txt", 2, 20);
-        write_zstd_state(&tmp.path, "20260101 120000.state.zstd", &[&fi_old]);
+        write_zstd_state(tmp.path(), "20260101 120000.state.zstd", &[&fi_old]);
 
         let checked = [FileCheckResult::New(fi_new)];
         let err =
-            write_state_with_timestamp(&tmp.path, "20260101 120000", checked.iter()).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
-        assert!(!tmp.path.join("20260101 120000.state").exists());
-        assert!(!tmp.path.join("20260101 120000.modified").exists());
-        assert!(!tmp.path.join("20260101 120000.missing").exists());
+            write_state_with_timestamp(tmp.path(), "20260101 120000", checked.iter()).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        assert!(!tmp.path().join("20260101 120000.state").exists());
+        assert!(!tmp.path().join("20260101 120000.modified").exists());
+        assert!(!tmp.path().join("20260101 120000.missing").exists());
 
-        let loaded = read_state(&tmp.path).unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded.get(Path::new("old.txt")), Some(&fi_old));
+        let loaded = read_state(tmp.path()).unwrap().unwrap();
+        assert_eq!(loaded.files.len(), 1);
+        assert_eq!(loaded.files.get(Path::new("old.txt")), Some(&fi_old));
     }
 
     #[test]
     fn write_state_rejects_same_timestamp_plain_collision() {
-        let tmp = TempDir::new("write-collision-plain");
+        let tmp = TempDir::new().unwrap();
         let fi_old = make_file_info("old.txt", 1, 10);
         let fi_new = make_file_info("new.txt", 2, 20);
-        write_plain_state(&tmp.path, "20260101 120000.state", &[&fi_old]);
+        write_plain_state(tmp.path(), "20260101 120000.state", &[&fi_old]);
 
         let checked = [FileCheckResult::New(fi_new)];
         let err =
-            write_state_with_timestamp(&tmp.path, "20260101 120000", checked.iter()).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
-        assert!(!tmp.path.join("20260101 120000.state.zstd").exists());
-        assert!(!tmp.path.join("20260101 120000.modified").exists());
-        assert!(!tmp.path.join("20260101 120000.missing").exists());
+            write_state_with_timestamp(tmp.path(), "20260101 120000", checked.iter()).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        assert!(!tmp.path().join("20260101 120000.state.zstd").exists());
+        assert!(!tmp.path().join("20260101 120000.modified").exists());
+        assert!(!tmp.path().join("20260101 120000.missing").exists());
 
-        let loaded = read_state(&tmp.path).unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded.get(Path::new("old.txt")), Some(&fi_old));
+        let loaded = read_state(tmp.path()).unwrap().unwrap();
+        assert_eq!(loaded.files.len(), 1);
+        assert_eq!(loaded.files.get(Path::new("old.txt")), Some(&fi_old));
     }
 
     #[test]
     fn write_state_succeeds_for_newer_timestamp_after_zstd() {
-        let tmp = TempDir::new("write-newer-after-zstd");
+        let tmp = TempDir::new().unwrap();
         let fi_old = make_file_info("old.txt", 1, 10);
         let fi_new = make_file_info("new.txt", 2, 20);
-        write_zstd_state(&tmp.path, "20260101 120000.state.zstd", &[&fi_old]);
+        write_zstd_state(tmp.path(), "20260101 120000.state.zstd", &[&fi_old]);
 
         let checked = [FileCheckResult::New(fi_new.clone())];
-        write_state_with_timestamp(&tmp.path, "20260101 120001", checked.iter()).unwrap();
+        write_state_with_timestamp(tmp.path(), "20260101 120001", checked.iter()).unwrap();
 
-        assert!(tmp.path.join("20260101 120001.state.zstd").is_file());
-        assert!(!tmp.path.join("20260101 120001.state").exists());
+        assert!(tmp.path().join("20260101 120001.state.zstd").is_file());
+        assert!(!tmp.path().join("20260101 120001.state").exists());
 
-        let loaded = read_state(&tmp.path).unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded.get(Path::new("new.txt")), Some(&fi_new));
+        let loaded = read_state(tmp.path()).unwrap().unwrap();
+        assert_eq!(loaded.files.len(), 1);
+        assert_eq!(loaded.files.get(Path::new("new.txt")), Some(&fi_new));
     }
 
     #[test]
     fn write_state_writes_zstd_state_and_plain_modified_and_missing() {
-        let tmp = TempDir::new("write-zstd-and-reports");
+        let tmp = TempDir::new().unwrap();
         let fi_new = make_file_info("new.txt", 1, 10);
         let fi_unchanged = make_file_info("unchanged.txt", 2, 20);
         let fi_mod_prev = make_file_info("modified.txt", 3, 30);
@@ -531,7 +729,7 @@ mod tests {
 
         let checked = [
             FileCheckResult::New(fi_new.clone()),
-            FileCheckResult::Unmodifed(fi_unchanged.clone()),
+            FileCheckResult::Unmodified(fi_unchanged.clone()),
             FileCheckResult::Modified(FileCheckResultModified {
                 previous: fi_mod_prev.clone(),
                 current: fi_mod_curr.clone(),
@@ -539,70 +737,157 @@ mod tests {
             FileCheckResult::Missing(fi_missing.clone()),
         ];
 
-        write_state_with_timestamp(&tmp.path, "20260101 120000", checked.iter()).unwrap();
+        write_state_with_timestamp(tmp.path(), "20260101 120000", checked.iter()).unwrap();
 
-        let zstd_path = tmp.path.join("20260101 120000.state.zstd");
+        let zstd_path = tmp.path().join("20260101 120000.state.zstd");
         assert!(zstd_path.is_file());
-        assert!(!tmp.path.join("20260101 120000.state").exists());
+        assert!(!tmp.path().join("20260101 120000.state").exists());
 
         let raw_zstd = fs::read(&zstd_path).unwrap();
         assert!(raw_zstd.starts_with(ZSTD_MAGIC));
 
         let decompressed = zstd::stream::decode_all(raw_zstd.as_slice()).unwrap();
-        let parsed = parse_state_reader(io::Cursor::new(decompressed)).unwrap();
+        let parsed = parse_state_reader(io::Cursor::new(decompressed), 3).unwrap();
         assert_eq!(parsed.len(), 3);
         assert_eq!(parsed.get(Path::new("new.txt")), Some(&fi_new));
         assert_eq!(parsed.get(Path::new("unchanged.txt")), Some(&fi_unchanged));
         assert_eq!(parsed.get(Path::new("modified.txt")), Some(&fi_mod_curr));
 
-        let loaded = read_state(&tmp.path).unwrap();
-        assert_eq!(loaded, parsed);
+        let loaded = read_state(tmp.path()).unwrap().unwrap();
+        assert_eq!(loaded.files, parsed);
 
-        let modified_bytes = fs::read(tmp.path.join("20260101 120000.modified")).unwrap();
+        let modified_bytes = fs::read(tmp.path().join("20260101 120000.modified")).unwrap();
         assert!(!modified_bytes.starts_with(ZSTD_MAGIC));
         let modified_text = String::from_utf8(modified_bytes).unwrap();
         let modified_lines: Vec<_> = modified_text.lines().collect();
         assert_eq!(modified_lines.len(), 1);
         assert_eq!(FileInfo::parse(modified_lines[0]).unwrap(), fi_mod_prev);
 
-        let missing_bytes = fs::read(tmp.path.join("20260101 120000.missing")).unwrap();
+        let missing_bytes = fs::read(tmp.path().join("20260101 120000.missing")).unwrap();
         assert!(!missing_bytes.starts_with(ZSTD_MAGIC));
         let missing_text = String::from_utf8(missing_bytes).unwrap();
         let missing_lines: Vec<_> = missing_text.lines().collect();
         assert_eq!(missing_lines.len(), 1);
         assert_eq!(FileInfo::parse(missing_lines[0]).unwrap(), fi_missing);
+
+        // Ensure no temporary files remain in state_dir.
+        let tmp_leftovers: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| {
+                let p = e.unwrap().path();
+                p.extension().is_some_and(|ext| ext == "tmp").then_some(p)
+            })
+            .collect();
+        assert!(
+            tmp_leftovers.is_empty(),
+            "leftover tmp files: {tmp_leftovers:?}"
+        );
     }
 
     #[test]
     fn write_state_writes_valid_empty_zstd_frame_when_no_files() {
-        let tmp = TempDir::new("write-empty-zstd");
-        write_state_with_timestamp(&tmp.path, "20260101 120000", std::iter::empty()).unwrap();
+        let tmp = TempDir::new().unwrap();
+        write_state_with_timestamp(tmp.path(), "20260101 120000", std::iter::empty()).unwrap();
 
-        let zstd_path = tmp.path.join("20260101 120000.state.zstd");
+        let zstd_path = tmp.path().join("20260101 120000.state.zstd");
         assert!(zstd_path.is_file());
         let raw = fs::read(&zstd_path).unwrap();
         assert!(raw.starts_with(ZSTD_MAGIC));
-        assert!(!tmp.path.join("20260101 120000.modified").exists());
-        assert!(!tmp.path.join("20260101 120000.missing").exists());
+        assert!(!tmp.path().join("20260101 120000.modified").exists());
+        assert!(!tmp.path().join("20260101 120000.missing").exists());
 
-        let loaded = read_state(&tmp.path).unwrap();
-        assert!(loaded.is_empty());
+        let loaded = read_state(tmp.path()).unwrap().unwrap();
+        assert!(loaded.files.is_empty());
     }
 
     #[test]
-    fn write_state_removes_empty_modified_and_missing_files() {
-        let tmp = TempDir::new("write-removes-empty-reports");
+    fn write_state_creates_reports_lazily_and_leaves_only_state_when_clean() {
+        let tmp = TempDir::new().unwrap();
         let fi_new = make_file_info("new.txt", 1, 10);
         let fi_unchanged = make_file_info("unchanged.txt", 2, 20);
         let checked = [
             FileCheckResult::New(fi_new),
-            FileCheckResult::Unmodifed(fi_unchanged),
+            FileCheckResult::Unmodified(fi_unchanged),
         ];
 
-        write_state_with_timestamp(&tmp.path, "20260101 120000", checked.iter()).unwrap();
+        write_state_with_timestamp(tmp.path(), "20260101 120000", checked.iter()).unwrap();
 
-        assert!(tmp.path.join("20260101 120000.state.zstd").is_file());
-        assert!(!tmp.path.join("20260101 120000.modified").exists());
-        assert!(!tmp.path.join("20260101 120000.missing").exists());
+        let entries: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["20260101 120000.state.zstd"]);
+    }
+
+    #[test]
+    fn next_available_timestamp_stem_handles_same_second_collisions_in_order() {
+        let tmp = TempDir::new().unwrap();
+        let fi_0 = make_file_info("v0.txt", 1, 10);
+        let fi_1 = make_file_info("v1.txt", 2, 20);
+        let fi_2 = make_file_info("v2.txt", 3, 30);
+
+        let stem_0 = next_available_timestamp_stem(tmp.path(), "20260101 120000").unwrap();
+        assert_eq!(stem_0, "20260101 120000");
+        write_state_with_timestamp(
+            tmp.path(),
+            &stem_0,
+            [FileCheckResult::New(fi_0.clone())].iter(),
+        )
+        .unwrap();
+
+        let stem_1 = next_available_timestamp_stem(tmp.path(), "20260101 120000").unwrap();
+        assert_eq!(stem_1, "20260101 120000_01");
+        write_state_with_timestamp(
+            tmp.path(),
+            &stem_1,
+            [FileCheckResult::New(fi_1.clone())].iter(),
+        )
+        .unwrap();
+
+        let stem_2 = next_available_timestamp_stem(tmp.path(), "20260101 120000").unwrap();
+        assert_eq!(stem_2, "20260101 120000_02");
+        write_state_with_timestamp(
+            tmp.path(),
+            &stem_2,
+            [FileCheckResult::New(fi_2.clone())].iter(),
+        )
+        .unwrap();
+
+        let loaded = read_state(tmp.path()).unwrap().unwrap();
+        assert_eq!(
+            loaded.path,
+            tmp.path().join("20260101 120000_02.state.zstd")
+        );
+        assert_eq!(loaded.files.get(Path::new("v2.txt")), Some(&fi_2));
+        assert!(!loaded.files.contains_key(Path::new("v0.txt")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_state_error_leaves_no_partial_or_tmp_files() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = TempDir::new().unwrap();
+        let fi_ok = make_file_info("ok.txt", 1, 10);
+        let fi_bad = FileInfo {
+            rel_path: PathBuf::from(OsStr::from_bytes(b"bad/\xff/file")),
+            sha256_digest: [2; 32],
+            mtime: SystemTime::UNIX_EPOCH,
+            len: 5,
+            last_seen: SystemTime::UNIX_EPOCH,
+            fully_read: SystemTime::UNIX_EPOCH,
+        };
+        let checked = [
+            FileCheckResult::New(fi_ok),
+            FileCheckResult::Missing(fi_bad),
+        ];
+
+        assert!(write_state_with_timestamp(tmp.path(), "20260101 120000", checked.iter()).is_err());
+        let remaining: Vec<_> = fs::read_dir(tmp.path()).unwrap().collect();
+        assert!(
+            remaining.is_empty(),
+            "expected empty state_dir after failed write"
+        );
     }
 }
