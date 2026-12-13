@@ -39,7 +39,7 @@ The update command can take additional arguments to - for example - exclude file
 
 It's not unusual to have copies of files somewhere other than the archive and these may need to be deleted at some point. Good examples would be a working copy on a local SSD or the SD card the images were shot on. In both cases these have limited space and need to be emptied periodically. To avoid accidentally deleting files that weren't added to the archive yet, run rusty-archive with the `verify` command. It will return an error if any files in the specified directory are not found in the archive state.
 
-The flag `--ignore-missing` tells rusty-archive it's okay to only find a subset of the archive in the specified directory. `--only-presence` just checks if a file with the same contents is in the archive, disregarding paths. By default rusty-archive verifies that an identical copy is found.
+The flag `--ignore-missing` tells rusty-archive it's okay to only find a subset of the archive in the specified directory. `--only-presence` just checks if a file with the same contents is in the archive, disregarding paths. By default rusty-archive verifies that an identical copy is found. Pass `--delete-found` to delete files in the specified directory that are verified to exist in the archive while keeping files that were not found or were modified.
 
 ```
 rusty-archive verify --ignore-missing --only-presence /path/to/state /path/to/sdcard

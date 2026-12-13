@@ -31,6 +31,9 @@ pub enum Cmd {
         /// Just check files are in the archive, don't verify paths
         only_presence: bool,
 
+        /// Delete files found in the archive
+        delete_found: bool,
+
         /// directory to store the state in
         #[bpaf(positional::<String>("STATE_DIR"))]
         state_dir: String,
