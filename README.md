@@ -23,7 +23,7 @@ rusty-archive needs a directory to store the state of your digital archive in, s
 mkdir /path/to/state
 ```
 
-That's.. it. Running your first update will find all the new (to rusty-archive anyway) files and store them in a timestamped file ending with .state.
+That's.. it. Running your first update will find all the new (to rusty-archive anyway) files and store them in a timestamped file ending with .state. Existing state files compressed with zstd (ending with .state.zstd) can also be read automatically.
 
 ### Update the state of your digital archive
 
