@@ -9,8 +9,8 @@ mod state;
 mod stats;
 mod verify;
 
-use anyhow::{Context, Result};
-use std::collections::HashSet;
+use anyhow::{Context, Result, bail};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Instant, SystemTime};
@@ -34,6 +34,8 @@ fn main() -> Result<()> {
         } => (state_dir.as_str(), directory.as_deref(), true),
     };
 
+    let utc_offset = state::local_utc_offset();
+
     let num_threads = opts.threads.unwrap_or(1);
     rayon::ThreadPoolBuilder::new()
         .num_threads(num_threads)
@@ -41,13 +43,24 @@ fn main() -> Result<()> {
     println!("using {num_threads} thread(s)");
 
     let start_load_old_state = Instant::now();
-    let mut old_states_by_filename = read_state(Path::new(state_dir))?;
-    println!(
-        "loaded previous states of {} files in {:.1?} from {}",
-        old_states_by_filename.len(),
-        start_load_old_state.elapsed(),
-        state_dir
-    );
+    let mut old_states_by_filename = match read_state(Path::new(state_dir))? {
+        Some(loaded) => {
+            println!(
+                "loaded previous states of {} files in {:.1?} from {}",
+                loaded.files.len(),
+                start_load_old_state.elapsed(),
+                loaded.path.display()
+            );
+            loaded.files
+        }
+        None => {
+            if matches!(opts.cmd, cli::Cmd::Verify { .. }) {
+                bail!("no state file found in {:?}", state_dir);
+            }
+            println!("no previous state found in {:?}", state_dir);
+            HashMap::new()
+        }
+    };
 
     let start = Instant::now();
     let stats = stats::StatsCollector::new();
@@ -202,7 +215,11 @@ fn main() -> Result<()> {
                 .collect::<Vec<_>>();
             stats.duplicates_removed(duplicates_removed);
 
-            write_state(Path::new(state_dir.as_str()), checked_files_deduped.iter())?;
+            write_state(
+                Path::new(state_dir.as_str()),
+                checked_files_deduped.iter(),
+                utc_offset,
+            )?;
 
             let newly_missing = checked_files_deduped
                 .iter()

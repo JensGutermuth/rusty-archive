@@ -1,33 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "rusty-archive-state-zstd-it-{}-{}-{}",
-            name,
-            std::process::id(),
-            id
-        ));
-        fs::create_dir_all(&path).unwrap();
-        Self { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
+use tempfile::TempDir;
 
 fn write_file(base: &Path, rel: &str, content: &[u8]) {
     let full = base.join(rel);
@@ -86,9 +60,9 @@ fn find_state_files(state_dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn update_writes_zstd_state_and_verify_reads_it() {
-    let tmp = TempDir::new("verify-zstd");
+    let tmp = TempDir::new().unwrap();
     let (state_dir, archive_dir) = create_archive_state(
-        &tmp.path,
+        tmp.path(),
         &[
             ("alpha.txt", b"alpha-data"),
             ("nested/beta.bin", b"beta-data"),
@@ -154,9 +128,9 @@ fn update_writes_zstd_state_and_verify_reads_it() {
 
 #[test]
 fn update_reads_zstd_state_file_and_skips_unchanged() {
-    let tmp = TempDir::new("update-zstd");
+    let tmp = TempDir::new().unwrap();
     let (state_dir, archive_dir) = create_archive_state(
-        &tmp.path,
+        tmp.path(),
         &[("one.txt", b"first-file"), ("sub/two.txt", b"second-file")],
     );
     // Use an older timestamp to avoid same-second filename collision with the next update.
@@ -194,9 +168,9 @@ fn update_reads_zstd_state_file_and_skips_unchanged() {
 
 #[test]
 fn update_writes_plain_modified_and_missing_alongside_zstd_state() {
-    let tmp = TempDir::new("update-reports-zstd");
+    let tmp = TempDir::new().unwrap();
     let (state_dir, archive_dir) = create_archive_state(
-        &tmp.path,
+        tmp.path(),
         &[
             ("keep.txt", b"keep-data"),
             ("modify.txt", b"initial"),
@@ -256,9 +230,9 @@ fn update_writes_plain_modified_and_missing_alongside_zstd_state() {
 
 #[test]
 fn verify_and_update_read_legacy_plain_state_files() {
-    let tmp = TempDir::new("legacy-plain");
+    let tmp = TempDir::new().unwrap();
     let (state_dir, archive_dir) = create_archive_state(
-        &tmp.path,
+        tmp.path(),
         &[("one.txt", b"first-file"), ("sub/two.txt", b"second-file")],
     );
 
@@ -309,9 +283,9 @@ fn verify_and_update_read_legacy_plain_state_files() {
 
 #[test]
 fn verify_fails_gracefully_on_corrupted_zstd_state_file() {
-    let tmp = TempDir::new("corrupt-zstd");
-    let state_dir = tmp.path.join("state");
-    let archive_dir = tmp.path.join("archive");
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let archive_dir = tmp.path().join("archive");
     fs::create_dir_all(&state_dir).unwrap();
     fs::create_dir_all(&archive_dir).unwrap();
     write_file(&archive_dir, "file.txt", b"hello");
@@ -334,4 +308,69 @@ fn verify_fails_gracefully_on_corrupted_zstd_state_file() {
         stderr
     );
     assert!(!stderr.contains("panicked at"), "stderr:\n{}", stderr);
+}
+
+#[test]
+fn verify_fails_fast_when_state_dir_is_empty() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("empty_state");
+    let target_dir = tmp.path().join("target");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&target_dir).unwrap();
+    write_file(&target_dir, "file.txt", b"should not even matter");
+
+    let output = run_cli(&[
+        "verify",
+        state_dir.to_str().unwrap(),
+        target_dir.to_str().unwrap(),
+    ]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no state file found"),
+        "stderr:\n{}",
+        stderr
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("files in archive"),
+        "verify should fail fast before scanning, stdout:\n{}",
+        stdout
+    );
+}
+
+#[test]
+fn update_succeeds_twice_within_same_second() {
+    let tmp = TempDir::new().unwrap();
+    let (state_dir, archive_dir) = create_archive_state(tmp.path(), &[("one.txt", b"one")]);
+    write_file(&archive_dir, "two.txt", b"two");
+
+    let second_update = run_cli(&[
+        "update",
+        state_dir.to_str().unwrap(),
+        archive_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        second_update.status.success(),
+        "second update failed: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&second_update.stdout),
+        String::from_utf8_lossy(&second_update.stderr)
+    );
+
+    let state_files = find_state_files(&state_dir);
+    assert_eq!(state_files.len(), 2, "state_files={state_files:?}");
+
+    let verify_out = run_cli(&[
+        "verify",
+        state_dir.to_str().unwrap(),
+        archive_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        verify_out.status.success(),
+        "verify failed: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&verify_out.stdout),
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
+    assert!(verify_stdout.contains("loaded previous states of 2 files"));
 }
