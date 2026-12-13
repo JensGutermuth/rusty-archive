@@ -4,8 +4,8 @@ use crate::file_info::FileInfo;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::fs::{File, remove_file};
-use std::io::{self, BufRead, BufReader, BufWriter};
+use std::fs::{self, File, remove_file};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use time::OffsetDateTime;
 use time_tz::ToTimezone;
@@ -26,6 +26,13 @@ impl StateFileFormat {
             Some(Self::Plain)
         } else {
             None
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Plain => "state",
+            Self::Zstd => "state.zstd",
         }
     }
 }
@@ -90,6 +97,23 @@ fn parse_state_reader<R: BufRead>(mut reader: R) -> Result<HashMap<PathBuf, File
     Ok(states)
 }
 
+fn ensure_no_state_collision(state_dir: &Path, timestamp: &str) -> Result<(), io::Error> {
+    for format in [StateFileFormat::Plain, StateFileFormat::Zstd] {
+        let path = state_dir.join(format!("{timestamp}.{}", format.extension()));
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("state file {:?} already exists", path),
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 pub fn write_state<'a>(
     state_dir: &Path,
     checked_files: impl Iterator<Item = &'a FileCheckResult>,
@@ -99,26 +123,44 @@ pub fn write_state<'a>(
     let format =
         time::format_description::parse_borrowed::<3>("[year][month][day] [hour][minute][second]")
             .unwrap();
+    let timestamp = now.format(&format).unwrap();
+    write_state_with_timestamp(state_dir, &timestamp, checked_files)
+}
+
+fn write_state_with_timestamp<'a>(
+    state_dir: &Path,
+    timestamp: &str,
+    checked_files: impl Iterator<Item = &'a FileCheckResult>,
+) -> Result<(), io::Error> {
+    ensure_no_state_collision(state_dir, timestamp)?;
+
+    let state_path = state_dir.join(format!(
+        "{timestamp}.{}",
+        StateFileFormat::Plain.extension()
+    ));
+    let modified_path = state_dir.join(format!("{timestamp}.modified"));
+    let missing_path = state_dir.join(format!("{timestamp}.missing"));
+
     let mut state_f = BufWriter::with_capacity(
         1024 * 1024,
         File::options()
             .write(true)
             .create_new(true)
-            .open(state_dir.join(format!("{}.state", now.format(&format).unwrap())))?,
+            .open(&state_path)?,
     );
     let mut modified_f = BufWriter::with_capacity(
         1024 * 1024,
         File::options()
             .write(true)
             .create_new(true)
-            .open(state_dir.join(format!("{}.modified", now.format(&format).unwrap())))?,
+            .open(&modified_path)?,
     );
     let mut missing_f = BufWriter::with_capacity(
         1024 * 1024,
         File::options()
             .write(true)
             .create_new(true)
-            .open(state_dir.join(format!("{}.missing", now.format(&format).unwrap())))?,
+            .open(&missing_path)?,
     );
 
     let mut modified_files = 0;
@@ -139,14 +181,17 @@ pub fn write_state<'a>(
             }
         }
     }
+    state_f.flush()?;
+    modified_f.flush()?;
+    missing_f.flush()?;
     drop(state_f);
     drop(modified_f);
     drop(missing_f);
     if modified_files == 0 {
-        remove_file(state_dir.join(format!("{}.modified", now.format(&format).unwrap())))?;
+        remove_file(&modified_path)?;
     }
     if missing_files == 0 {
-        remove_file(state_dir.join(format!("{}.missing", now.format(&format).unwrap())))?;
+        remove_file(&missing_path)?;
     }
 
     Ok(())
@@ -412,5 +457,59 @@ mod tests {
             err.to_string().contains("Failed to read state from"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[test]
+    fn write_state_rejects_same_timestamp_zstd_collision() {
+        let tmp = TempDir::new("write-collision-zstd");
+        let fi_old = make_file_info("old.txt", 1, 10);
+        let fi_new = make_file_info("new.txt", 2, 20);
+        write_zstd_state(&tmp.path, "20260101 120000.state.zstd", &[&fi_old]);
+
+        let checked = [FileCheckResult::New(fi_new)];
+        let err =
+            write_state_with_timestamp(&tmp.path, "20260101 120000", checked.iter()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!tmp.path.join("20260101 120000.state").exists());
+        assert!(!tmp.path.join("20260101 120000.modified").exists());
+        assert!(!tmp.path.join("20260101 120000.missing").exists());
+
+        let loaded = read_state(&tmp.path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.get(Path::new("old.txt")), Some(&fi_old));
+    }
+
+    #[test]
+    fn write_state_rejects_same_timestamp_plain_collision() {
+        let tmp = TempDir::new("write-collision-plain");
+        let fi_old = make_file_info("old.txt", 1, 10);
+        let fi_new = make_file_info("new.txt", 2, 20);
+        write_plain_state(&tmp.path, "20260101 120000.state", &[&fi_old]);
+
+        let checked = [FileCheckResult::New(fi_new)];
+        let err =
+            write_state_with_timestamp(&tmp.path, "20260101 120000", checked.iter()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!tmp.path.join("20260101 120000.modified").exists());
+        assert!(!tmp.path.join("20260101 120000.missing").exists());
+
+        let loaded = read_state(&tmp.path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.get(Path::new("old.txt")), Some(&fi_old));
+    }
+
+    #[test]
+    fn write_state_succeeds_for_newer_timestamp_after_zstd() {
+        let tmp = TempDir::new("write-newer-after-zstd");
+        let fi_old = make_file_info("old.txt", 1, 10);
+        let fi_new = make_file_info("new.txt", 2, 20);
+        write_zstd_state(&tmp.path, "20260101 120000.state.zstd", &[&fi_old]);
+
+        let checked = [FileCheckResult::New(fi_new.clone())];
+        write_state_with_timestamp(&tmp.path, "20260101 120001", checked.iter()).unwrap();
+
+        let loaded = read_state(&tmp.path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.get(Path::new("new.txt")), Some(&fi_new));
     }
 }
