@@ -7,6 +7,7 @@ mod file_check;
 mod file_info;
 mod state;
 mod stats;
+mod verify;
 
 use anyhow::{Context, Result};
 use std::collections::HashSet;
@@ -32,6 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             state_dir,
             directory,
             only_presence: _,
+            delete_found: _,
         } => (state_dir.as_str(), directory.as_deref(), true),
     };
 
@@ -220,144 +222,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli::Cmd::Verify {
             ignore_missing,
             only_presence,
+            delete_found,
             state_dir: _,
             directory: _,
         } => {
-            let archive_sha256_digests = checked_files
-                .iter()
-                .filter_map(|f| match &f {
-                    FileCheckResult::Unmodifed(fi) | FileCheckResult::Missing(fi) => {
-                        Some(fi.sha256_digest)
-                    }
-                    FileCheckResult::Modified(fi_mod) => Some(fi_mod.previous.sha256_digest),
-                    FileCheckResult::New(_) => None,
-                })
-                .collect::<HashSet<_>>();
-
-            match (ignore_missing, only_presence) {
-                (true, true) => {
-                    // ensure all files found are present in the archive
-                    let not_present = checked_files
-                        .iter()
-                        .filter(|f| match f {
-                            FileCheckResult::New(fi) => {
-                                if !archive_sha256_digests.contains(&fi.sha256_digest) {
-                                    println!("NOT IN ARCHIVE: {:}", fi.rel_path.to_string_lossy());
-                                    return true;
-                                }
-                                false
-                            }
-                            FileCheckResult::Modified(fi_mod) => {
-                                if !archive_sha256_digests.contains(&fi_mod.current.sha256_digest) {
-                                    println!(
-                                        "NOT IN ARCHIVE: {:}",
-                                        fi_mod.current.rel_path.to_string_lossy()
-                                    );
-                                    return true;
-                                }
-                                false
-                            }
-                            FileCheckResult::Unmodifed(_) | FileCheckResult::Missing(_) => false,
-                        })
-                        .count();
-                    stats.print_results_for_verify(start.elapsed());
-                    println!("└ {} files not found in archive", not_present);
-                    if not_present > 0 {
-                        return Err(
-                            anyhow::Error::msg("not all files were found in the archive").into(),
-                        );
-                    }
-                }
-                (true, false) => {
-                    // ensure the files found match the ones in the archive at that path
-                    let missing_or_modified = checked_files
-                        .iter()
-                        .filter(|f| {
-                            if let FileCheckResult::Modified(fi_mod) = f {
-                                println!(
-                                    "MODIFIED: {:}",
-                                    fi_mod.current.rel_path.to_string_lossy()
-                                );
-                                return true;
-                            }
-                            false
-                        })
-                        .count();
-                    let new = checked_files
-                        .iter()
-                        .filter(|f| matches!(f, FileCheckResult::New(_)))
-                        .count();
-                    stats.print_results_for_verify(start.elapsed());
-                    println!("└ {} files modified", missing_or_modified);
-                    println!("└ {} files not found in archive", new);
-                    if missing_or_modified > 0 || new > 0 {
-                        return Err(anyhow::Error::msg(
-                            "files modified or files not found in archive",
-                        )
-                        .into());
-                    }
-                }
-                (false, true) => {
-                    // ensure all files in the archive are found somewhere
-                    let not_present = checked_files
-                        .iter()
-                        .filter(|f| match f {
-                            FileCheckResult::New(fi) => {
-                                !archive_sha256_digests.contains(&fi.sha256_digest)
-                            }
-                            FileCheckResult::Modified(fi_mod) => {
-                                !archive_sha256_digests.contains(&fi_mod.current.sha256_digest)
-                            }
-                            FileCheckResult::Unmodifed(_) | FileCheckResult::Missing(_) => false,
-                        })
-                        .count();
-                    let mut missing_sha256 = archive_sha256_digests;
-                    for file in &checked_files {
-                        match file {
-                            FileCheckResult::New(fi) | FileCheckResult::Unmodifed(fi) => {
-                                missing_sha256.remove(&fi.sha256_digest);
-                            }
-                            FileCheckResult::Modified(fi_mod) => {
-                                missing_sha256.remove(&fi_mod.current.sha256_digest);
-                            }
-                            _ => {}
-                        }
-                    }
-                    println!("└ {} files not found in archive", not_present);
-                    println!("└ {} files in archive not found", missing_sha256.len());
-                    if not_present > 0 || !missing_sha256.is_empty() {
-                        return Err(anyhow::Error::msg(
-                            "files not found in archive and / or files in archive not found",
-                        )
-                        .into());
-                    }
-                }
-                (false, false) => {
-                    // ensure all files in the archive are found at their path
-                    let missing_or_modified = checked_files
-                        .iter()
-                        .filter(|f| {
-                            matches!(
-                                f,
-                                FileCheckResult::Missing(_) | FileCheckResult::Modified(_)
-                            )
-                        })
-                        .count();
-                    let new = checked_files
-                        .iter()
-                        .filter(|f| matches!(f, FileCheckResult::New(_)))
-                        .count();
-                    println!("└ {} files missing or modified", missing_or_modified);
-                    println!("└ {} files not found in archive", new);
-
-                    if missing_or_modified > 0 || new > 0 {
-                        return Err(anyhow::Error::msg(
-                            "files missing, modified and / or not found in archive",
-                        )
-                        .into());
-                    }
-                }
-            }
+            verify::run_verify(
+                &checked_files,
+                base_path,
+                verify::VerifyOptions {
+                    ignore_missing,
+                    only_presence,
+                    delete_found,
+                },
+                &stats,
+                start.elapsed(),
+            )?;
         }
     }
 
