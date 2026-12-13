@@ -99,11 +99,11 @@ fn update_writes_zstd_state_and_verify_reads_it() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stdout.contains("loaded previous states of 2 files"),
-        "stdout:\n{}",
-        stdout
+        stderr.contains("loaded previous states of 2 files"),
+        "stderr:\n{}",
+        stderr
     );
 
     write_file(&archive_dir, "alpha.txt", b"tampered-data");
@@ -114,15 +114,16 @@ fn update_writes_zstd_state_and_verify_reads_it() {
     ]);
     assert!(!output_modified.status.success());
     let stdout_modified = String::from_utf8_lossy(&output_modified.stdout);
+    let stderr_modified = String::from_utf8_lossy(&output_modified.stderr);
     assert!(
-        stdout_modified.contains("M alpha.txt"),
+        stdout_modified.contains("MODIFIED: alpha.txt"),
         "stdout:\n{}",
         stdout_modified
     );
     assert!(
-        stdout_modified.contains("└ 1 files missing or modified"),
-        "stdout:\n{}",
-        stdout_modified
+        stderr_modified.contains("└ 1 files modified"),
+        "stderr:\n{}",
+        stderr_modified
     );
 }
 
@@ -148,14 +149,14 @@ fn update_reads_zstd_state_file_and_skips_unchanged() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stdout.contains("loaded previous states of 2 files"),
-        "stdout:\n{}",
-        stdout
+        stderr.contains("loaded previous states of 2 files"),
+        "stderr:\n{}",
+        stderr
     );
-    assert!(stdout.contains("└ 0 files read"), "stdout:\n{}", stdout);
-    assert!(stdout.contains("2 files unchanged"), "stdout:\n{}", stdout);
+    assert!(stderr.contains("└ 0 files read"), "stderr:\n{}", stderr);
+    assert!(stderr.contains("2 files unchanged"), "stderr:\n{}", stderr);
 
     let state_files = find_state_files(&state_dir);
     assert_eq!(state_files.len(), 2);
@@ -253,8 +254,8 @@ fn verify_and_update_read_legacy_plain_state_files() {
         String::from_utf8_lossy(&verify_out.stdout),
         String::from_utf8_lossy(&verify_out.stderr)
     );
-    let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
-    assert!(verify_stdout.contains("loaded previous states of 2 files"));
+    let verify_stderr = String::from_utf8_lossy(&verify_out.stderr);
+    assert!(verify_stderr.contains("loaded previous states of 2 files"));
 
     let update_out = run_cli(&[
         "update",
@@ -267,10 +268,10 @@ fn verify_and_update_read_legacy_plain_state_files() {
         String::from_utf8_lossy(&update_out.stdout),
         String::from_utf8_lossy(&update_out.stderr)
     );
-    let update_stdout = String::from_utf8_lossy(&update_out.stdout);
-    assert!(update_stdout.contains("loaded previous states of 2 files"));
-    assert!(update_stdout.contains("└ 0 files read"));
-    assert!(update_stdout.contains("2 files unchanged"));
+    let update_stderr = String::from_utf8_lossy(&update_out.stderr);
+    assert!(update_stderr.contains("loaded previous states of 2 files"));
+    assert!(update_stderr.contains("└ 0 files read"));
+    assert!(update_stderr.contains("2 files unchanged"));
 
     let state_files = find_state_files(&state_dir);
     assert_eq!(state_files.len(), 2);
@@ -371,6 +372,6 @@ fn update_succeeds_twice_within_same_second() {
         String::from_utf8_lossy(&verify_out.stdout),
         String::from_utf8_lossy(&verify_out.stderr)
     );
-    let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
-    assert!(verify_stdout.contains("loaded previous states of 2 files"));
+    let verify_stderr = String::from_utf8_lossy(&verify_out.stderr);
+    assert!(verify_stderr.contains("loaded previous states of 2 files"));
 }

@@ -31,6 +31,8 @@ pub struct ScanOptions<'a> {
 pub struct ScanResult {
     pub checked_files: Vec<FileCheckResult>,
     pub stats: StatsCollector,
+    pub archive_file_count: u64,
+    pub files_in_target: u64,
     pub elapsed: Duration,
 }
 
@@ -64,6 +66,13 @@ impl ExcludeFilters {
     }
 
     fn allows_entry(&self, entry: &DirEntry) -> bool {
+        // Never exclude the root directory itself (e.g. `--exclude-directory '^\.'` on `.`).
+        if entry.depth() == 0 {
+            return true;
+        }
+        if self.is_path_excluded(entry.path()) {
+            return false;
+        }
         let file_name = entry.file_name().to_string_lossy();
         if entry.file_type().is_dir() {
             self.directories
@@ -271,9 +280,6 @@ fn scan_pipelined_single_io(
                     break;
                 }
             };
-            if filters.is_path_excluded(file.path()) {
-                continue;
-            }
 
             *files_checked += 1;
 
@@ -529,9 +535,6 @@ fn scan_parallel(
                     break;
                 }
             };
-            if filters.is_path_excluded(file.path()) {
-                continue;
-            }
 
             *files_checked += 1;
 
@@ -616,6 +619,7 @@ pub fn scan(
         options.exclude_path,
     )?;
 
+    let archive_file_count = old_states_by_filename.len() as u64;
     let archive_file_sizes = match options.mode {
         ScanMode::Verify {
             only_presence: true,
@@ -675,6 +679,8 @@ pub fn scan(
     Ok(ScanResult {
         checked_files,
         stats,
+        archive_file_count,
+        files_in_target: files_checked,
         elapsed: start.elapsed(),
     })
 }
@@ -1016,5 +1022,76 @@ mod tests {
         )
         .unwrap();
         assert!(res.checked_files.is_empty());
+    }
+
+    #[test]
+    fn exclude_directory_never_excludes_root_entry() {
+        let dir = TempDir::new().unwrap();
+        let dot_root = dir.path().join(".archive_root");
+        let hidden_sub = dot_root.join(".hidden");
+        fs::create_dir_all(&hidden_sub).unwrap();
+        fs::write(dot_root.join("visible.txt"), b"keep").unwrap();
+        fs::write(hidden_sub.join("secret.txt"), b"skip").unwrap();
+
+        let re = [Regex::new(r"^\.").unwrap()];
+        let res = scan(
+            ScanOptions {
+                base_path: &dot_root,
+                num_threads: 1,
+                mode: ScanMode::Update {
+                    read_all_files: false,
+                },
+                exclude_directory: &re,
+                exclude_file: &[],
+                exclude_path: &[],
+            },
+            HashMap::new(),
+            &|_| {},
+        )
+        .unwrap();
+        let rel_paths: Vec<_> = res.checked_files.iter().map(|r| r.rel_path()).collect();
+        assert_eq!(rel_paths, vec![Path::new("visible.txt")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclude_path_prunes_directory_without_walking_children() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var_os("USER").is_some_and(|u| u == "root") {
+            return;
+        }
+
+        let dir = TempDir::new().unwrap();
+        let skipped_dir = dir.path().join("skip_me");
+        fs::create_dir_all(&skipped_dir).unwrap();
+        fs::write(skipped_dir.join("inner.txt"), b"unreachable").unwrap();
+        fs::write(dir.path().join("keep.txt"), b"ok").unwrap();
+        fs::set_permissions(&skipped_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let re = [Regex::new(r"skip_me$").unwrap()];
+        let res = scan(
+            ScanOptions {
+                base_path: dir.path(),
+                num_threads: 1,
+                mode: ScanMode::Update {
+                    read_all_files: false,
+                },
+                exclude_directory: &[],
+                exclude_file: &[],
+                exclude_path: &re,
+            },
+            HashMap::new(),
+            &|_| {},
+        );
+        let _ = fs::set_permissions(&skipped_dir, fs::Permissions::from_mode(0o755));
+
+        let scan_res = res.unwrap();
+        let rel_paths: Vec<_> = scan_res
+            .checked_files
+            .iter()
+            .map(|r| r.rel_path())
+            .collect();
+        assert_eq!(rel_paths, vec![Path::new("keep.txt")]);
     }
 }

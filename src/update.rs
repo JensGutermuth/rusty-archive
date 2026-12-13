@@ -3,13 +3,34 @@ use crate::scanner::ScanResult;
 use crate::state::write_state;
 use anyhow::Result;
 use std::collections::HashSet;
+use std::io;
 use std::path::Path;
+use std::time::Duration;
 use time::UtcOffset;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateReport {
+    pub files_checked: u64,
+    pub files_read: u64,
+    pub bytes_read: u64,
+    pub files_new: u64,
+    pub files_modified: u64,
+    pub files_unchanged: u64,
+    pub files_unchanged_size: u64,
+    pub files_moved_or_deduped: u64,
+    pub files_missing: u64,
+    pub files_not_found: u64,
+    pub elapsed: Duration,
+}
 
 pub struct UpdateDeduplication {
     pub checked_files: Vec<FileCheckResult>,
     pub duplicates_removed: u64,
-    pub newly_missing: u64,
+    pub files_new: u64,
+    pub files_modified: u64,
+    pub files_unchanged: u64,
+    pub files_unchanged_size: u64,
+    pub files_missing: u64,
 }
 
 pub fn deduplicate_checked_files(checked_files: Vec<FileCheckResult>) -> UpdateDeduplication {
@@ -49,31 +70,67 @@ pub fn deduplicate_checked_files(checked_files: Vec<FileCheckResult>) -> UpdateD
         })
         .collect::<Vec<_>>();
 
-    let newly_missing = checked_files_deduped
-        .iter()
-        .filter(|f| {
-            matches!(
-                f,
-                FileCheckResult::Missing(_) | FileCheckResult::Modified(_)
-            )
-        })
-        .count() as u64;
+    let mut files_new = 0_u64;
+    let mut files_modified = 0_u64;
+    let mut files_unchanged = 0_u64;
+    let mut files_unchanged_size = 0_u64;
+    let mut files_missing = 0_u64;
+
+    for item in &checked_files_deduped {
+        match item {
+            FileCheckResult::New(_) => files_new += 1,
+            FileCheckResult::Modified(_) => files_modified += 1,
+            FileCheckResult::Unmodified(fi) => {
+                files_unchanged += 1;
+                files_unchanged_size += fi.len;
+            }
+            FileCheckResult::Missing(_) => files_missing += 1,
+            FileCheckResult::NewUnhashed(_) | FileCheckResult::ModifiedUnhashed(_) => {}
+        }
+    }
 
     UpdateDeduplication {
         checked_files: checked_files_deduped,
         duplicates_removed,
-        newly_missing,
+        files_new,
+        files_modified,
+        files_unchanged,
+        files_unchanged_size,
+        files_missing,
     }
 }
 
-pub fn run_update(state_dir: &Path, scan: ScanResult, utc_offset: UtcOffset) -> Result<()> {
+pub fn run_update(
+    state_dir: &Path,
+    scan: ScanResult,
+    utc_offset: UtcOffset,
+    quiet: bool,
+) -> Result<UpdateReport> {
     let dedup = deduplicate_checked_files(scan.checked_files);
     scan.stats.duplicates_removed(dedup.duplicates_removed);
 
     write_state(state_dir, dedup.checked_files.iter(), utc_offset)?;
-    scan.stats
-        .print_results_for_update(scan.elapsed, dedup.newly_missing);
-    Ok(())
+
+    let raw = scan.stats.get_results();
+    let report = UpdateReport {
+        files_checked: raw.files_checked,
+        files_read: raw.files_read,
+        bytes_read: raw.bytes_read,
+        files_new: dedup.files_new,
+        files_modified: dedup.files_modified,
+        files_unchanged: dedup.files_unchanged,
+        files_unchanged_size: dedup.files_unchanged_size,
+        files_moved_or_deduped: dedup.duplicates_removed,
+        files_missing: dedup.files_missing,
+        files_not_found: dedup.duplicates_removed + dedup.files_missing,
+        elapsed: scan.elapsed,
+    };
+
+    if !quiet {
+        scan.stats
+            .write_results_for_update(&mut io::stderr(), &report)?;
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -86,7 +143,7 @@ mod tests {
     use std::collections::HashMap;
     use std::fs;
     use std::path::PathBuf;
-    use std::time::{Duration, SystemTime};
+    use std::time::SystemTime;
     use tempfile::TempDir;
 
     fn make_fi(path: &str, digest_seed: u8) -> FileInfo {
@@ -119,7 +176,11 @@ mod tests {
 
         let dedup = deduplicate_checked_files(checked);
         assert_eq!(dedup.duplicates_removed, 2);
-        assert_eq!(dedup.newly_missing, 2);
+        // Modified files are no longer double-counted under files_missing.
+        assert_eq!(dedup.files_missing, 1);
+        assert_eq!(dedup.files_modified, 1);
+        assert_eq!(dedup.files_new, 2);
+        assert_eq!(dedup.files_unchanged, 1);
         assert_eq!(dedup.checked_files.len(), 5);
         assert!(matches!(
             dedup
@@ -128,6 +189,70 @@ mod tests {
                 .find(|r| r.rel_path() == Path::new("reused.txt")),
             Some(FileCheckResult::New(_))
         ));
+    }
+
+    #[test]
+    fn run_update_reports_consistent_not_found_and_modified_counts() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        let archive_dir = tmp.path().join("archive");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&archive_dir).unwrap();
+        fs::write(archive_dir.join("mod.txt"), b"original-1").unwrap();
+        fs::write(archive_dir.join("move_src.txt"), b"movable").unwrap();
+        fs::write(archive_dir.join("gone.txt"), b"deleted").unwrap();
+
+        let scan1 = scan(
+            ScanOptions {
+                base_path: &archive_dir,
+                num_threads: 1,
+                mode: ScanMode::Update {
+                    read_all_files: false,
+                },
+                exclude_directory: &[],
+                exclude_file: &[],
+                exclude_path: &[],
+            },
+            HashMap::new(),
+            &|_| {},
+        )
+        .unwrap();
+        run_update(&state_dir, scan1, UtcOffset::UTC, true).unwrap();
+
+        let loaded1 = read_state(&state_dir).unwrap().unwrap();
+        fs::write(archive_dir.join("mod.txt"), b"modified-content-longer").unwrap();
+        fs::rename(
+            archive_dir.join("move_src.txt"),
+            archive_dir.join("move_dst.txt"),
+        )
+        .unwrap();
+        fs::remove_file(archive_dir.join("gone.txt")).unwrap();
+
+        let scan2 = scan(
+            ScanOptions {
+                base_path: &archive_dir,
+                num_threads: 1,
+                mode: ScanMode::Update {
+                    read_all_files: false,
+                },
+                exclude_directory: &[],
+                exclude_file: &[],
+                exclude_path: &[],
+            },
+            loaded1.files,
+            &|_| {},
+        )
+        .unwrap();
+        let report = run_update(&state_dir, scan2, UtcOffset::UTC, true).unwrap();
+
+        assert_eq!(report.files_modified, 1);
+        assert_eq!(report.files_new, 1);
+        assert_eq!(report.files_moved_or_deduped, 1);
+        assert_eq!(report.files_missing, 1);
+        assert_eq!(
+            report.files_not_found,
+            report.files_moved_or_deduped + report.files_missing
+        );
     }
 
     #[test]
@@ -155,7 +280,7 @@ mod tests {
             &|_| {},
         )
         .unwrap();
-        run_update(&state_dir, scan1, UtcOffset::UTC).unwrap();
+        run_update(&state_dir, scan1, UtcOffset::UTC, true).unwrap();
 
         let loaded1 = read_state(&state_dir).unwrap().unwrap();
         assert_eq!(loaded1.files.len(), 2);
@@ -177,7 +302,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(scan2.stats.get_results().files_read, 0);
-        run_update(&state_dir, scan2, UtcOffset::UTC).unwrap();
+        let rep2 = run_update(&state_dir, scan2, UtcOffset::UTC, true).unwrap();
+        assert_eq!(rep2.files_unchanged, 2);
 
         // Third run: --read-all-files hashes everything again
         let loaded2 = read_state(&state_dir).unwrap().unwrap();
@@ -197,6 +323,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(scan3.stats.get_results().files_read, 2);
-        run_update(&state_dir, scan3, UtcOffset::UTC).unwrap();
+        let rep3 = run_update(&state_dir, scan3, UtcOffset::UTC, true).unwrap();
+        assert_eq!(rep3.files_unchanged, 2);
+        assert_eq!(rep3.files_read, 2);
     }
 }

@@ -13,12 +13,23 @@ use std::time::Instant;
 fn main() -> Result<()> {
     let utc_offset = local_utc_offset();
     let opts = commandline_options().run();
+    let common = opts.resolve_common()?;
+
+    if let cli::Cmd::Verify {
+        delete_found: false,
+        dry_run: true,
+        ..
+    } = opts.cmd
+    {
+        bail!("--dry-run requires --delete-found");
+    }
 
     let (state_dir, directory, mode) = match &opts.cmd {
         cli::Cmd::Update {
             state_dir,
             directory,
             read_all_files,
+            ..
         } => (
             state_dir.as_path(),
             directory.as_deref(),
@@ -27,11 +38,10 @@ fn main() -> Result<()> {
             },
         ),
         cli::Cmd::Verify {
-            ignore_missing: _,
             state_dir,
             directory,
             only_presence,
-            delete_found: _,
+            ..
         } => (
             state_dir.as_path(),
             directory.as_deref(),
@@ -41,25 +51,31 @@ fn main() -> Result<()> {
         ),
     };
 
-    let num_threads = opts.threads.map_or(1, NonZeroUsize::get);
-    println!("using {num_threads} thread(s)");
+    let num_threads = common.threads.map_or(1, NonZeroUsize::get);
+    if !common.quiet {
+        eprintln!("using {num_threads} thread(s)");
+    }
 
     let start_load_old_state = Instant::now();
     let old_states_by_filename = match read_state(state_dir)? {
         Some(loaded) => {
-            println!(
-                "loaded previous states of {} files in {:.1?} from {}",
-                loaded.files.len(),
-                start_load_old_state.elapsed(),
-                loaded.path.display()
-            );
+            if !common.quiet {
+                eprintln!(
+                    "loaded previous states of {} files in {:.1?} from {}",
+                    loaded.files.len(),
+                    start_load_old_state.elapsed(),
+                    loaded.path.display()
+                );
+            }
             loaded.files
         }
         None => {
             if matches!(opts.cmd, cli::Cmd::Verify { .. }) {
                 bail!("no state file found in {:?}", state_dir);
             }
-            println!("no previous state found in {:?}", state_dir);
+            if !common.quiet {
+                eprintln!("no previous state found in {:?}", state_dir);
+            }
             HashMap::new()
         }
     };
@@ -70,32 +86,57 @@ fn main() -> Result<()> {
             base_path,
             num_threads,
             mode,
-            exclude_directory: &opts.exclude_directory,
-            exclude_file: &opts.exclude_file,
-            exclude_path: &opts.exclude_path,
+            exclude_directory: &common.exclude_directory,
+            exclude_file: &common.exclude_file,
+            exclude_path: &common.exclude_path,
         },
         old_states_by_filename,
-        &|check_result| match check_result {
-            FileCheckResult::New(fi) => println!("+ {}", fi.rel_path.display()),
-            FileCheckResult::Unmodified(fi) => println!("  {}", fi.rel_path.display()),
-            FileCheckResult::Modified(fi_mod) => {
-                println!("M {}", fi_mod.current.rel_path.display());
+        &|check_result| match mode {
+            ScanMode::Update { .. } => {
+                if common.quiet {
+                    return;
+                }
+                match check_result {
+                    FileCheckResult::New(fi) => println!("+ {}", fi.rel_path.display()),
+                    FileCheckResult::Modified(fi_mod) => {
+                        println!("M {}", fi_mod.current.rel_path.display());
+                    }
+                    FileCheckResult::Unmodified(fi) if common.verbose => {
+                        eprintln!("  {}", fi.rel_path.display());
+                    }
+                    FileCheckResult::Unmodified(_)
+                    | FileCheckResult::Missing(_)
+                    | FileCheckResult::NewUnhashed(_)
+                    | FileCheckResult::ModifiedUnhashed(_) => {}
+                }
             }
-            FileCheckResult::ModifiedUnhashed(fi) => {
-                println!("M {}", fi.rel_path.display());
+            ScanMode::Verify { .. } => {
+                if common.verbose {
+                    match check_result {
+                        FileCheckResult::New(fi) => eprintln!("+ {}", fi.rel_path.display()),
+                        FileCheckResult::Unmodified(fi) => eprintln!("  {}", fi.rel_path.display()),
+                        FileCheckResult::Modified(fi_mod) => {
+                            eprintln!("M {}", fi_mod.current.rel_path.display());
+                        }
+                        FileCheckResult::ModifiedUnhashed(fi) => {
+                            eprintln!("M {}", fi.rel_path.display());
+                        }
+                        FileCheckResult::Missing(_) | FileCheckResult::NewUnhashed(_) => {}
+                    }
+                }
             }
-            FileCheckResult::Missing(_) | FileCheckResult::NewUnhashed(_) => {}
         },
     )?;
 
     match &opts.cmd {
         cli::Cmd::Update { state_dir, .. } => {
-            run_update(state_dir, scan_result, utc_offset)?;
+            run_update(state_dir, scan_result, utc_offset, common.quiet)?;
         }
         cli::Cmd::Verify {
             ignore_missing,
             only_presence,
             delete_found,
+            dry_run,
             ..
         } => {
             run_verify(
@@ -105,7 +146,11 @@ fn main() -> Result<()> {
                     ignore_missing: *ignore_missing,
                     only_presence: *only_presence,
                     delete_found: *delete_found,
+                    dry_run: *dry_run,
+                    quiet: common.quiet,
                 },
+                scan_result.archive_file_count,
+                scan_result.files_in_target,
                 &scan_result.stats,
                 scan_result.elapsed,
             )?;

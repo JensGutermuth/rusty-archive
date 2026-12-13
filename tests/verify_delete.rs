@@ -64,6 +64,7 @@ fn verify_delete_found_only_presence_deletes_archived_and_keeps_unarchived() {
     assert!(!output.status.success());
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     let moved_rel = Path::new("DCIM").join("moved_b.txt");
     let unsaved_rel = Path::new("DCIM").join("unsaved.txt");
     assert!(stdout.contains("DELETED: a.txt"), "stdout:\n{}", stdout);
@@ -80,7 +81,7 @@ fn verify_delete_found_only_presence_deletes_archived_and_keeps_unarchived() {
         "stdout:\n{}",
         stdout
     );
-    assert!(stdout.contains("└ 2 files deleted"), "stdout:\n{}", stdout);
+    assert!(stderr.contains("└ 2 files deleted"), "stderr:\n{}", stderr);
 
     assert!(!target_dir.join("a.txt").exists());
     assert!(!target_dir.join("DCIM/moved_b.txt").exists());
@@ -117,8 +118,8 @@ fn verify_delete_found_only_presence_exits_zero_when_all_archived() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("└ 3 files deleted"), "stdout:\n{}", stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("└ 3 files deleted"), "stderr:\n{}", stderr);
     assert!(!target_dir.join("copy1/one.bin").exists());
     assert!(!target_dir.join("copy2/one_dup.bin").exists());
     assert!(!target_dir.join("two.bin").exists());
@@ -149,9 +150,15 @@ fn verify_delete_found_strict_paths_deletes_only_exact_matches() {
     assert!(!output.status.success());
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stdout.contains("DELETED: exact.txt"), "stdout:\n{}", stdout);
     assert!(stdout.contains("MODIFIED: mod.txt"), "stdout:\n{}", stdout);
-    assert!(stdout.contains("└ 1 files deleted"), "stdout:\n{}", stdout);
+    assert!(
+        stdout.contains("NOT IN ARCHIVE: moved.txt"),
+        "stdout:\n{}",
+        stdout
+    );
+    assert!(stderr.contains("└ 1 files deleted"), "stderr:\n{}", stderr);
 
     assert!(!target_dir.join("exact.txt").exists());
     assert!(target_dir.join("mod.txt").is_file());
@@ -187,8 +194,8 @@ fn verify_delete_found_respects_exclude_file() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("└ 1 files deleted"), "stdout:\n{}", stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("└ 1 files deleted"), "stderr:\n{}", stderr);
     assert!(!target_dir.join("photo.jpg").exists());
     assert!(target_dir.join("ignore.tmp").is_file());
 }
@@ -216,7 +223,9 @@ fn verify_without_delete_found_preserves_files() {
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stdout.contains("files deleted"), "stdout:\n{}", stdout);
+    assert!(!stderr.contains("files deleted"), "stderr:\n{}", stderr);
     assert!(target_dir.join("doc.txt").is_file());
 }
 

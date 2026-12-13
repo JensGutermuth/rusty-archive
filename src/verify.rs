@@ -4,6 +4,7 @@ use crate::stats::StatsCollector;
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::fs;
+use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -12,16 +13,15 @@ pub struct VerifyOptions {
     pub ignore_missing: bool,
     pub only_presence: bool,
     pub delete_found: bool,
+    pub dry_run: bool,
+    pub quiet: bool,
 }
 
 pub struct VerifyReport<'a> {
     pub found_in_archive: Vec<&'a FileInfo>,
-    pub not_in_archive: Vec<&'a Path>,
     pub modified: Vec<&'a Path>,
-    pub missing_or_modified_count: usize,
-    pub not_present_count: usize,
-    pub new_count: usize,
-    pub missing_archive_digests_count: usize,
+    pub missing: Vec<&'a Path>,
+    pub not_in_archive: Vec<&'a Path>,
     pub error_message: Option<&'static str>,
 }
 
@@ -97,17 +97,14 @@ pub fn evaluate_verify<'a>(
                 .iter()
                 .filter_map(|f| unarchived_rel_path(f, digests))
                 .collect();
-            let not_present_count = not_in_archive.len();
+            let error_message =
+                (!not_in_archive.is_empty()).then_some("not all files were found in the archive");
             VerifyReport {
                 found_in_archive,
-                not_in_archive,
                 modified: Vec::new(),
-                missing_or_modified_count: 0,
-                not_present_count,
-                new_count: 0,
-                missing_archive_digests_count: 0,
-                error_message: (not_present_count > 0)
-                    .then_some("not all files were found in the archive"),
+                missing: Vec::new(),
+                not_in_archive,
+                error_message,
             }
         }
         (true, false) => {
@@ -119,29 +116,30 @@ pub fn evaluate_verify<'a>(
                     _ => None,
                 })
                 .collect();
-            let new_count = checked_files
+            let not_in_archive: Vec<&Path> = checked_files
                 .iter()
-                .filter(|f| matches!(f, FileCheckResult::New(_) | FileCheckResult::NewUnhashed(_)))
-                .count();
-            let missing_or_modified_count = modified.len();
+                .filter_map(|f| match f {
+                    FileCheckResult::New(fi) => Some(fi.rel_path.as_path()),
+                    FileCheckResult::NewUnhashed(rel) => Some(rel.as_path()),
+                    _ => None,
+                })
+                .collect();
+            let error_message = (!modified.is_empty() || !not_in_archive.is_empty())
+                .then_some("files modified or files not found in archive");
             VerifyReport {
                 found_in_archive,
-                not_in_archive: Vec::new(),
                 modified,
-                missing_or_modified_count,
-                not_present_count: 0,
-                new_count,
-                missing_archive_digests_count: 0,
-                error_message: (missing_or_modified_count > 0 || new_count > 0)
-                    .then_some("files modified or files not found in archive"),
+                missing: Vec::new(),
+                not_in_archive,
+                error_message,
             }
         }
         (false, true) => {
             let digests = archive_sha256_digests.expect("digests built when only_presence is true");
-            let not_present_count = checked_files
+            let not_in_archive: Vec<&Path> = checked_files
                 .iter()
-                .filter(|f| unarchived_rel_path(f, &digests).is_some())
-                .count();
+                .filter_map(|f| unarchived_rel_path(f, &digests))
+                .collect();
             let mut missing_sha256 = digests;
             for file in checked_files {
                 match file {
@@ -156,52 +154,73 @@ pub fn evaluate_verify<'a>(
                     | FileCheckResult::Missing(_) => {}
                 }
             }
-            let missing_archive_digests_count = missing_sha256.len();
+            let mut missing: Vec<&Path> = checked_files
+                .iter()
+                .filter_map(|f| match f {
+                    FileCheckResult::Missing(fi) | FileCheckResult::ModifiedUnhashed(fi)
+                        if missing_sha256.contains(&fi.sha256_digest) =>
+                    {
+                        Some(fi.rel_path.as_path())
+                    }
+                    FileCheckResult::Modified(fi_mod)
+                        if missing_sha256.contains(&fi_mod.previous.sha256_digest) =>
+                    {
+                        Some(fi_mod.previous.rel_path.as_path())
+                    }
+                    _ => None,
+                })
+                .collect();
+            missing.sort_unstable();
+            let error_message = (!not_in_archive.is_empty() || !missing.is_empty())
+                .then_some("files not found in archive and / or files in archive not found");
             VerifyReport {
                 found_in_archive,
-                not_in_archive: Vec::new(),
                 modified: Vec::new(),
-                missing_or_modified_count: 0,
-                not_present_count,
-                new_count: 0,
-                missing_archive_digests_count,
-                error_message: (not_present_count > 0 || missing_archive_digests_count > 0)
-                    .then_some("files not found in archive and / or files in archive not found"),
+                missing,
+                not_in_archive,
+                error_message,
             }
         }
         (false, false) => {
-            let missing_or_modified_count = checked_files
+            let modified: Vec<&Path> = checked_files
                 .iter()
-                .filter(|f| {
-                    matches!(
-                        f,
-                        FileCheckResult::Missing(_)
-                            | FileCheckResult::Modified(_)
-                            | FileCheckResult::ModifiedUnhashed(_)
-                    )
+                .filter_map(|f| match f {
+                    FileCheckResult::Modified(fi_mod) => Some(fi_mod.current.rel_path.as_path()),
+                    FileCheckResult::ModifiedUnhashed(fi) => Some(fi.rel_path.as_path()),
+                    _ => None,
                 })
-                .count();
-            let new_count = checked_files
+                .collect();
+            let missing: Vec<&Path> = checked_files
                 .iter()
-                .filter(|f| matches!(f, FileCheckResult::New(_) | FileCheckResult::NewUnhashed(_)))
-                .count();
+                .filter_map(|f| match f {
+                    FileCheckResult::Missing(fi) => Some(fi.rel_path.as_path()),
+                    _ => None,
+                })
+                .collect();
+            let not_in_archive: Vec<&Path> = checked_files
+                .iter()
+                .filter_map(|f| match f {
+                    FileCheckResult::New(fi) => Some(fi.rel_path.as_path()),
+                    FileCheckResult::NewUnhashed(rel) => Some(rel.as_path()),
+                    _ => None,
+                })
+                .collect();
+            let error_message =
+                (!modified.is_empty() || !missing.is_empty() || !not_in_archive.is_empty())
+                    .then_some("files missing, modified and / or not found in archive");
             VerifyReport {
                 found_in_archive,
-                not_in_archive: Vec::new(),
-                modified: Vec::new(),
-                missing_or_modified_count,
-                not_present_count: 0,
-                new_count,
-                missing_archive_digests_count: 0,
-                error_message: (missing_or_modified_count > 0 || new_count > 0)
-                    .then_some("files missing, modified and / or not found in archive"),
+                modified,
+                missing,
+                not_in_archive,
+                error_message,
             }
         }
     }
 }
 
 /// Deletes a verified regular file after re-checking it has not changed since hashing.
-fn delete_verified_file(base_path: &Path, fi: &FileInfo) -> Result<()> {
+fn delete_verified_file(base_path: &Path, fi: &FileInfo, out: &mut impl Write) -> Result<()> {
     let full_path = base_path.join(&fi.rel_path);
     let metadata = fs::symlink_metadata(&full_path)
         .with_context(|| format!("Failed to read metadata before deleting {:?}", full_path))?;
@@ -226,69 +245,136 @@ fn delete_verified_file(base_path: &Path, fi: &FileInfo) -> Result<()> {
 
     fs::remove_file(&full_path)
         .with_context(|| format!("Failed to delete file {:?}", full_path))?;
-    println!("DELETED: {}", fi.rel_path.display());
+    writeln!(out, "DELETED: {}", fi.rel_path.display())?;
     Ok(())
 }
 
-fn delete_found_files(base_path: &Path, found_files: &[&FileInfo]) -> Result<usize> {
+fn delete_found_files(
+    base_path: &Path,
+    found_files: &[&FileInfo],
+    out: &mut impl Write,
+) -> Result<usize> {
     for fi in found_files {
-        delete_verified_file(base_path, fi)?;
+        delete_verified_file(base_path, fi, out)?;
     }
     Ok(found_files.len())
 }
 
-/// Evaluates verification results, optionally deletes archived files, and prints the summary.
+/// Evaluates verification results, optionally deletes archived files, and writes status/summary output.
+#[allow(clippy::too_many_arguments)]
 pub fn run_verify(
     checked_files: &[FileCheckResult],
     base_path: &Path,
     options: VerifyOptions,
+    archive_file_count: u64,
+    target_file_count: u64,
     stats: &StatsCollector,
     elapsed: Duration,
 ) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    run_verify_with_io(
+        checked_files,
+        base_path,
+        options,
+        archive_file_count,
+        target_file_count,
+        stats,
+        elapsed,
+        &mut stdout,
+        &mut stderr,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_verify_with_io(
+    checked_files: &[FileCheckResult],
+    base_path: &Path,
+    options: VerifyOptions,
+    archive_file_count: u64,
+    target_file_count: u64,
+    stats: &StatsCollector,
+    elapsed: Duration,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<()> {
+    if options.dry_run && !options.delete_found {
+        bail!("--dry-run requires --delete-found");
+    }
+
     let report = evaluate_verify(checked_files, options);
 
-    let deleted = if options.delete_found {
-        Some(delete_found_files(base_path, &report.found_in_archive)?)
+    let deletion_outcome = if options.delete_found {
+        if options.dry_run {
+            for fi in &report.found_in_archive {
+                writeln!(stdout, "WOULD DELETE: {}", fi.rel_path.display())?;
+            }
+            Some((report.found_in_archive.len(), true))
+        } else {
+            let count = delete_found_files(base_path, &report.found_in_archive, stdout)?;
+            Some((count, false))
+        }
     } else {
         None
     };
 
-    match (options.ignore_missing, options.only_presence) {
-        (true, true) => {
-            for rel_path in &report.not_in_archive {
-                println!("NOT IN ARCHIVE: {}", rel_path.display());
-            }
-            stats.print_results_for_verify(elapsed);
-            println!("└ {} files not found in archive", report.not_present_count);
-        }
-        (true, false) => {
-            for rel_path in &report.modified {
-                println!("MODIFIED: {}", rel_path.display());
-            }
-            stats.print_results_for_verify(elapsed);
-            println!("└ {} files modified", report.missing_or_modified_count);
-            println!("└ {} files not found in archive", report.new_count);
-        }
-        (false, true) => {
-            stats.print_results_for_verify(elapsed);
-            println!("└ {} files not found in archive", report.not_present_count);
-            println!(
-                "└ {} files in archive not found",
-                report.missing_archive_digests_count
-            );
-        }
-        (false, false) => {
-            stats.print_results_for_verify(elapsed);
-            println!(
-                "└ {} files missing or modified",
-                report.missing_or_modified_count
-            );
-            println!("└ {} files not found in archive", report.new_count);
-        }
+    for rel_path in &report.modified {
+        writeln!(stdout, "MODIFIED: {}", rel_path.display())?;
+    }
+    for rel_path in &report.missing {
+        writeln!(stdout, "MISSING: {}", rel_path.display())?;
+    }
+    for rel_path in &report.not_in_archive {
+        writeln!(stdout, "NOT IN ARCHIVE: {}", rel_path.display())?;
     }
 
-    if let Some(deleted) = deleted {
-        println!("└ {} files deleted", deleted);
+    if !options.quiet {
+        stats.write_results_for_verify(stderr, archive_file_count, target_file_count, elapsed)?;
+        match (options.ignore_missing, options.only_presence) {
+            (true, true) => {
+                writeln!(
+                    stderr,
+                    "└ {} files not found in archive",
+                    report.not_in_archive.len()
+                )?;
+            }
+            (true, false) => {
+                writeln!(stderr, "└ {} files modified", report.modified.len())?;
+                writeln!(
+                    stderr,
+                    "└ {} files not found in archive",
+                    report.not_in_archive.len()
+                )?;
+            }
+            (false, true) => {
+                writeln!(
+                    stderr,
+                    "└ {} files not found in archive",
+                    report.not_in_archive.len()
+                )?;
+                writeln!(
+                    stderr,
+                    "└ {} files in archive not found",
+                    report.missing.len()
+                )?;
+            }
+            (false, false) => {
+                writeln!(stderr, "└ {} files missing", report.missing.len())?;
+                writeln!(stderr, "└ {} files modified", report.modified.len())?;
+                writeln!(
+                    stderr,
+                    "└ {} files not found in archive",
+                    report.not_in_archive.len()
+                )?;
+            }
+        }
+        if let Some((count, is_dry_run)) = deletion_outcome {
+            if is_dry_run {
+                writeln!(stderr, "└ {} files would be deleted (dry run)", count)?;
+            } else {
+                writeln!(stderr, "└ {} files deleted", count)?;
+            }
+        }
     }
 
     if let Some(err_msg) = report.error_message {
@@ -359,7 +445,11 @@ mod tests {
                 ignore_missing: true,
                 only_presence: true,
                 delete_found: true,
+                dry_run: false,
+                quiet: true,
             },
+            2,
+            3,
             &StatsCollector::new(),
             Duration::from_millis(10),
         )
@@ -370,6 +460,69 @@ mod tests {
         assert!(!dir.path().join("sub/moved.txt").exists());
         assert!(dir.path().join("sub/keep.txt").is_file());
         assert!(dir.path().join("sub").is_dir());
+    }
+
+    #[test]
+    fn delete_found_dry_run_preserves_all_files() {
+        let dir = TempDir::new().unwrap();
+        let same_path = create_file_info(dir.path(), "same.txt", b"archived");
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        run_verify_with_io(
+            &[FileCheckResult::Unmodified(same_path)],
+            dir.path(),
+            VerifyOptions {
+                ignore_missing: false,
+                only_presence: false,
+                delete_found: true,
+                dry_run: true,
+                quiet: false,
+            },
+            1,
+            1,
+            &StatsCollector::new(),
+            Duration::from_millis(10),
+            &mut stdout,
+            &mut stderr,
+        )
+        .unwrap();
+
+        assert!(dir.path().join("same.txt").is_file());
+        assert_eq!(
+            String::from_utf8(stdout).unwrap(),
+            "WOULD DELETE: same.txt\n"
+        );
+        assert!(
+            String::from_utf8(stderr)
+                .unwrap()
+                .contains("1 files would be deleted (dry run)")
+        );
+    }
+
+    #[test]
+    fn dry_run_without_delete_found_errors() {
+        let dir = TempDir::new().unwrap();
+        let err = run_verify(
+            &[],
+            dir.path(),
+            VerifyOptions {
+                ignore_missing: false,
+                only_presence: false,
+                delete_found: false,
+                dry_run: true,
+                quiet: true,
+            },
+            0,
+            0,
+            &StatsCollector::new(),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--dry-run requires --delete-found")
+        );
     }
 
     #[test]
@@ -396,7 +549,11 @@ mod tests {
                 ignore_missing: true,
                 only_presence: true,
                 delete_found: true,
+                dry_run: false,
+                quiet: true,
             },
+            2,
+            3,
             &StatsCollector::new(),
             Duration::from_millis(10),
         )
@@ -430,7 +587,11 @@ mod tests {
                 ignore_missing: true,
                 only_presence: true,
                 delete_found: true,
+                dry_run: false,
+                quiet: true,
             },
+            2,
+            1,
             &StatsCollector::new(),
             Duration::from_millis(10),
         )
@@ -465,7 +626,11 @@ mod tests {
                 ignore_missing: true,
                 only_presence: false,
                 delete_found: true,
+                dry_run: false,
+                quiet: true,
             },
+            2,
+            3,
             &StatsCollector::new(),
             Duration::from_millis(10),
         )
@@ -494,7 +659,11 @@ mod tests {
                 ignore_missing: false,
                 only_presence: false,
                 delete_found: false,
+                dry_run: false,
+                quiet: true,
             },
+            1,
+            1,
             &StatsCollector::new(),
             Duration::from_millis(10),
         )
@@ -519,7 +688,11 @@ mod tests {
                 ignore_missing: false,
                 only_presence: false,
                 delete_found: true,
+                dry_run: false,
+                quiet: true,
             },
+            2,
+            1,
             &StatsCollector::new(),
             Duration::from_millis(10),
         )
@@ -544,7 +717,11 @@ mod tests {
                 ignore_missing: false,
                 only_presence: true,
                 delete_found: true,
+                dry_run: false,
+                quiet: true,
             },
+            1,
+            1,
             &StatsCollector::new(),
             Duration::from_millis(10),
         )
@@ -566,7 +743,11 @@ mod tests {
                 ignore_missing: true,
                 only_presence: true,
                 delete_found: true,
+                dry_run: false,
+                quiet: true,
             },
+            1,
+            1,
             &StatsCollector::new(),
             Duration::from_millis(10),
         )
@@ -576,34 +757,61 @@ mod tests {
     }
 
     #[test]
-    fn evaluate_verify_handles_unhashed_variants_across_modes() {
+    fn evaluate_verify_lists_mismatches_across_all_four_modes() {
         let archive_fi = dummy_file_info("size_diff.txt", b"old-bytes");
+        let missing_fi = dummy_file_info("gone.txt", b"missing-bytes");
         let checked = vec![
-            FileCheckResult::ModifiedUnhashed(archive_fi.clone()),
+            FileCheckResult::Missing(missing_fi),
+            FileCheckResult::ModifiedUnhashed(archive_fi),
             FileCheckResult::NewUnhashed(PathBuf::from("extra.txt")),
         ];
 
-        let strict_report = evaluate_verify(
+        let strict_all = evaluate_verify(
+            &checked,
+            VerifyOptions {
+                ignore_missing: false,
+                only_presence: false,
+                delete_found: true,
+                dry_run: false,
+                quiet: true,
+            },
+        );
+        assert!(strict_all.found_in_archive.is_empty());
+        assert_eq!(strict_all.missing, vec![Path::new("gone.txt")]);
+        assert_eq!(strict_all.modified, vec![Path::new("size_diff.txt")]);
+        assert_eq!(strict_all.not_in_archive, vec![Path::new("extra.txt")]);
+
+        let strict_ignore = evaluate_verify(
             &checked,
             VerifyOptions {
                 ignore_missing: true,
                 only_presence: false,
-                delete_found: true,
+                delete_found: false,
+                dry_run: false,
+                quiet: true,
             },
         );
-        assert!(strict_report.found_in_archive.is_empty());
-        assert_eq!(strict_report.modified, vec![Path::new("size_diff.txt")]);
-        assert_eq!(strict_report.new_count, 1);
+        assert!(strict_ignore.missing.is_empty());
+        assert_eq!(strict_ignore.modified, vec![Path::new("size_diff.txt")]);
+        assert_eq!(strict_ignore.not_in_archive, vec![Path::new("extra.txt")]);
 
-        let presence_report = evaluate_verify(
+        let presence_all = evaluate_verify(
             &checked,
             VerifyOptions {
                 ignore_missing: false,
                 only_presence: true,
                 delete_found: false,
+                dry_run: false,
+                quiet: true,
             },
         );
-        assert_eq!(presence_report.not_present_count, 2);
-        assert_eq!(presence_report.missing_archive_digests_count, 1);
+        assert_eq!(
+            presence_all.missing,
+            vec![Path::new("gone.txt"), Path::new("size_diff.txt")]
+        );
+        assert_eq!(
+            presence_all.not_in_archive,
+            vec![Path::new("size_diff.txt"), Path::new("extra.txt")]
+        );
     }
 }
