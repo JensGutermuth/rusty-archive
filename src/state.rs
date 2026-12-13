@@ -32,23 +32,29 @@ enum StateFileFormat {
 }
 
 impl StateFileFormat {
-    fn from_file_name(file_name: &OsStr) -> Option<Self> {
-        let name = file_name.to_string_lossy();
-        if name.ends_with(".state.zstd") {
-            Some(Self::Zstd)
-        } else if name.ends_with(".state") {
-            Some(Self::Plain)
-        } else {
-            None
-        }
-    }
+    const OUTPUT_EXTENSION: &'static str = "state.zst";
+    const ALL_STATE_EXTENSIONS: &'static [&'static str] = &["state", "state.zst", "state.zstd"];
 
-    fn extension(self) -> &'static str {
-        match self {
-            Self::Plain => "state",
-            Self::Zstd => "state.zstd",
-        }
+    fn parse_file_name(file_name: &OsStr) -> Option<(String, u8, Self)> {
+        let name = file_name.to_string_lossy();
+        [
+            (".state.zst", 2, Self::Zstd),
+            (".state.zstd", 1, Self::Zstd),
+            (".state", 0, Self::Plain),
+        ]
+        .into_iter()
+        .find_map(|(suffix, priority, format)| {
+            name.strip_suffix(suffix)
+                .map(|stem| (stem.to_owned(), priority, format))
+        })
     }
+}
+
+struct StateCandidate {
+    stem: String,
+    priority: u8,
+    path: PathBuf,
+    format: StateFileFormat,
 }
 
 struct TempFileGuard(Option<PathBuf>);
@@ -142,21 +148,36 @@ pub fn read_state(state_dir: &Path) -> Result<Option<LoadedState>> {
         .collect::<Result<Vec<_>, _>>()
         .with_context(|| format!("Unable to list files in state directory {:?}", state_dir))?;
 
-    let state_file = entries.into_iter().rev().find_map(|entry| {
-        if entry.depth() == 0 {
-            return None;
-        }
-        let format = StateFileFormat::from_file_name(entry.file_name())?;
-        if !entry.path().is_file() {
-            return None;
-        }
-        Some((entry.into_path(), format))
-    });
+    let state_file = entries
+        .into_iter()
+        .filter_map(|entry| {
+            if entry.depth() == 0 {
+                return None;
+            }
+            let (stem, priority, format) = StateFileFormat::parse_file_name(entry.file_name())?;
+            if !entry.path().is_file() {
+                return None;
+            }
+            Some(StateCandidate {
+                stem,
+                priority,
+                path: entry.into_path(),
+                format,
+            })
+        })
+        .max_by(|a, b| {
+            a.stem
+                .cmp(&b.stem)
+                .then_with(|| a.priority.cmp(&b.priority))
+        });
 
-    if let Some((path, format)) = state_file {
-        let files = read_state_file(&path, format)
-            .with_context(|| format!("Failed to read state from {:?}", path))?;
-        Ok(Some(LoadedState { path, files }))
+    if let Some(candidate) = state_file {
+        let files = read_state_file(&candidate.path, candidate.format)
+            .with_context(|| format!("Failed to read state from {:?}", candidate.path))?;
+        Ok(Some(LoadedState {
+            path: candidate.path,
+            files,
+        }))
     } else {
         Ok(None)
     }
@@ -212,12 +233,11 @@ fn parse_state_reader<R: BufRead>(
 }
 
 fn ensure_no_state_collision(state_dir: &Path, timestamp: &str) -> Result<(), io::Error> {
-    for ext in [
-        StateFileFormat::Plain.extension(),
-        StateFileFormat::Zstd.extension(),
-        "modified",
-        "missing",
-    ] {
+    for ext in StateFileFormat::ALL_STATE_EXTENSIONS
+        .iter()
+        .copied()
+        .chain(["modified", "modified.zst", "missing", "missing.zst"])
+    {
         let path = state_dir.join(format!("{timestamp}.{ext}"));
         match fs::symlink_metadata(&path) {
             Ok(_) => {
@@ -336,8 +356,11 @@ fn write_state_with_timestamp<'a>(
     let tmp_id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
 
-    let state_path = state_dir.join(format!("{timestamp}.{}", StateFileFormat::Zstd.extension()));
-    let state_tmp_path = state_dir.join(format!("{timestamp}.state.zstd.{pid}.{tmp_id}.tmp"));
+    let state_path = state_dir.join(format!("{timestamp}.{}", StateFileFormat::OUTPUT_EXTENSION));
+    let state_tmp_path = state_dir.join(format!(
+        "{timestamp}.{}.{pid}.{tmp_id}.tmp",
+        StateFileFormat::OUTPUT_EXTENSION
+    ));
     let modified_path = state_dir.join(format!("{timestamp}.modified"));
     let modified_tmp_path = state_dir.join(format!("{timestamp}.modified.{pid}.{tmp_id}.tmp"));
     let missing_path = state_dir.join(format!("{timestamp}.missing"));
@@ -469,6 +492,20 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let fi_a = make_file_info("a.txt", 3, 30);
         let fi_b = make_file_info("dir/b.bin", 4, 40);
+        write_zstd_state(tmp.path(), "20260101 120000.state.zst", &[&fi_a, &fi_b]);
+
+        let loaded = read_state(tmp.path()).unwrap().unwrap();
+        assert_eq!(loaded.path, tmp.path().join("20260101 120000.state.zst"));
+        assert_eq!(loaded.files.len(), 2);
+        assert_eq!(loaded.files.get(Path::new("a.txt")), Some(&fi_a));
+        assert_eq!(loaded.files.get(Path::new("dir/b.bin")), Some(&fi_b));
+    }
+
+    #[test]
+    fn read_state_reads_legacy_state_zstd_file() {
+        let tmp = TempDir::new().unwrap();
+        let fi_a = make_file_info("a.txt", 3, 30);
+        let fi_b = make_file_info("dir/b.bin", 4, 40);
         write_zstd_state(tmp.path(), "20260101 120000.state.zstd", &[&fi_a, &fi_b]);
 
         let loaded = read_state(tmp.path()).unwrap().unwrap();
@@ -484,7 +521,7 @@ mod tests {
         let fi_old = make_file_info("old.txt", 1, 10);
         let fi_new = make_file_info("new.txt", 2, 20);
         write_plain_state(tmp.path(), "20260101 120000.state", &[&fi_old]);
-        write_zstd_state(tmp.path(), "20260102 120000.state.zstd", &[&fi_new]);
+        write_zstd_state(tmp.path(), "20260102 120000.state.zst", &[&fi_new]);
 
         let loaded = read_state(tmp.path()).unwrap().unwrap();
         assert_eq!(loaded.files.len(), 1);
@@ -496,7 +533,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let fi_old = make_file_info("old.txt", 1, 10);
         let fi_new = make_file_info("new.txt", 2, 20);
-        write_zstd_state(tmp.path(), "20260101 120000.state.zstd", &[&fi_old]);
+        write_zstd_state(tmp.path(), "20260101 120000.state.zst", &[&fi_old]);
         write_plain_state(tmp.path(), "20260102 120000.state", &[&fi_new]);
 
         let loaded = read_state(tmp.path()).unwrap().unwrap();
@@ -510,11 +547,41 @@ mod tests {
         let fi_plain = make_file_info("plain.txt", 1, 10);
         let fi_zstd = make_file_info("zstd.txt", 2, 20);
         write_plain_state(tmp.path(), "20260102 120000.state", &[&fi_plain]);
-        write_zstd_state(tmp.path(), "20260102 120000.state.zstd", &[&fi_zstd]);
+        write_zstd_state(tmp.path(), "20260102 120000.state.zst", &[&fi_zstd]);
 
         let loaded = read_state(tmp.path()).unwrap().unwrap();
         assert_eq!(loaded.files.len(), 1);
         assert_eq!(loaded.files.get(Path::new("zstd.txt")), Some(&fi_zstd));
+    }
+
+    #[test]
+    fn read_state_prefers_state_zst_over_state_zstd_and_plain_on_same_timestamp() {
+        let tmp = TempDir::new().unwrap();
+        let fi_plain = make_file_info("plain.txt", 1, 10);
+        let fi_zstd = make_file_info("zstd.txt", 2, 20);
+        let fi_zst = make_file_info("zst.txt", 3, 30);
+        write_plain_state(tmp.path(), "20260102 120000.state", &[&fi_plain]);
+        write_zstd_state(tmp.path(), "20260102 120000.state.zstd", &[&fi_zstd]);
+        write_zstd_state(tmp.path(), "20260102 120000.state.zst", &[&fi_zst]);
+
+        let loaded = read_state(tmp.path()).unwrap().unwrap();
+        assert_eq!(loaded.path, tmp.path().join("20260102 120000.state.zst"));
+        assert_eq!(loaded.files.len(), 1);
+        assert_eq!(loaded.files.get(Path::new("zst.txt")), Some(&fi_zst));
+
+        // If a newer timestamp exists only as .state.zstd, it wins over an older .state.zst.
+        let fi_newer_zstd = make_file_info("newer_zstd.txt", 4, 40);
+        write_zstd_state(tmp.path(), "20260103 120000.state.zstd", &[&fi_newer_zstd]);
+        let loaded_newer = read_state(tmp.path()).unwrap().unwrap();
+        assert_eq!(
+            loaded_newer.path,
+            tmp.path().join("20260103 120000.state.zstd")
+        );
+        assert_eq!(loaded_newer.files.len(), 1);
+        assert_eq!(
+            loaded_newer.files.get(Path::new("newer_zstd.txt")),
+            Some(&fi_newer_zstd)
+        );
     }
 
     #[test]
@@ -528,7 +595,7 @@ mod tests {
         let frame2 = zstd::stream::encode_all(encode_state_bytes(&[&fi_b]).as_slice(), 0).unwrap();
         combined.extend_from_slice(&frame2);
 
-        fs::write(tmp.path().join("20260101 120000.state.zstd"), combined).unwrap();
+        fs::write(tmp.path().join("20260101 120000.state.zst"), combined).unwrap();
 
         let loaded = read_state(tmp.path()).unwrap().unwrap();
         assert_eq!(loaded.files.len(), 2);
@@ -540,7 +607,7 @@ mod tests {
     fn read_state_reads_empty_zstd_frame() {
         let tmp = TempDir::new().unwrap();
         let compressed = zstd::stream::encode_all(b"".as_slice(), 0).unwrap();
-        fs::write(tmp.path().join("20260101 120000.state.zstd"), compressed).unwrap();
+        fs::write(tmp.path().join("20260101 120000.state.zst"), compressed).unwrap();
 
         let loaded = read_state(tmp.path()).unwrap().unwrap();
         assert!(loaded.files.is_empty());
@@ -550,27 +617,37 @@ mod tests {
     fn read_state_ignores_non_state_files_and_directories() {
         let tmp = TempDir::new().unwrap();
         let fi_a = make_file_info("valid.txt", 7, 70);
-        write_zstd_state(tmp.path(), "20260101 120000.state.zstd", &[&fi_a]);
+        write_zstd_state(tmp.path(), "20260101 120000.state.zst", &[&fi_a]);
 
         fs::write(tmp.path().join("20260103 120000.missing"), b"ignored").unwrap();
+        fs::write(tmp.path().join("20260103 120000.missing.zst"), b"ignored").unwrap();
         fs::write(tmp.path().join("20260103 120000.modified"), b"ignored").unwrap();
+        fs::write(tmp.path().join("20260103 120000.modified.zst"), b"ignored").unwrap();
+        fs::write(tmp.path().join("20260103 120000.zst"), b"ignored").unwrap();
         fs::write(tmp.path().join("20260103 120000.zstd"), b"ignored").unwrap();
-        fs::write(tmp.path().join("20260103 120000.state.zst"), b"ignored").unwrap();
+        fs::write(tmp.path().join("20260103 120000.state.sorted"), b"ignored").unwrap();
+        fs::write(tmp.path().join("20260103 120000.state.uniq"), b"ignored").unwrap();
+        fs::write(tmp.path().join("20260103 120000.state.zst.tmp"), b"ignored").unwrap();
         fs::write(
             tmp.path().join("20260103 120000.state.zstd.tmp"),
             b"ignored",
         )
         .unwrap();
         fs::create_dir_all(tmp.path().join("20260104 120000.state")).unwrap();
+        fs::create_dir_all(tmp.path().join("20260104 120000.state.zst")).unwrap();
         fs::create_dir_all(tmp.path().join("20260104 120000.state.zstd")).unwrap();
 
         let loaded = read_state(tmp.path()).unwrap().unwrap();
         assert_eq!(loaded.files.len(), 1);
         assert_eq!(loaded.files.get(Path::new("valid.txt")), Some(&fi_a));
 
-        let dir_named_like_state = tmp.path().join("archive.state.zstd");
-        fs::create_dir_all(&dir_named_like_state).unwrap();
-        assert!(read_state(&dir_named_like_state).unwrap().is_none());
+        let dir_named_like_zst = tmp.path().join("archive.state.zst");
+        fs::create_dir_all(&dir_named_like_zst).unwrap();
+        assert!(read_state(&dir_named_like_zst).unwrap().is_none());
+
+        let dir_named_like_zstd = tmp.path().join("archive.state.zstd");
+        fs::create_dir_all(&dir_named_like_zstd).unwrap();
+        assert!(read_state(&dir_named_like_zstd).unwrap().is_none());
     }
 
     #[test]
@@ -583,7 +660,7 @@ mod tests {
     fn read_state_errors_on_corrupted_zstd() {
         let tmp = TempDir::new().unwrap();
         fs::write(
-            tmp.path().join("20260101 120000.state.zstd"),
+            tmp.path().join("20260101 120000.state.zst"),
             b"not valid zstd data",
         )
         .unwrap();
@@ -604,7 +681,7 @@ mod tests {
             zstd::stream::encode_all(encode_state_bytes(&[&fi_a, &fi_b]).as_slice(), 0).unwrap();
         assert!(compressed.len() > 8);
         fs::write(
-            tmp.path().join("20260101 120000.state.zstd"),
+            tmp.path().join("20260101 120000.state.zst"),
             &compressed[..compressed.len() / 2],
         )
         .unwrap();
@@ -619,7 +696,7 @@ mod tests {
     #[test]
     fn read_state_errors_on_zero_byte_zstd_file() {
         let tmp = TempDir::new().unwrap();
-        fs::write(tmp.path().join("20260101 120000.state.zstd"), b"").unwrap();
+        fs::write(tmp.path().join("20260101 120000.state.zst"), b"").unwrap();
 
         let err = read_state(tmp.path()).unwrap_err();
         assert!(
@@ -633,7 +710,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let compressed =
             zstd::stream::encode_all(b"this is not a valid state line\n".as_slice(), 0).unwrap();
-        fs::write(tmp.path().join("20260101 120000.state.zstd"), compressed).unwrap();
+        fs::write(tmp.path().join("20260101 120000.state.zst"), compressed).unwrap();
 
         let err = read_state(tmp.path()).unwrap_err();
         assert!(
@@ -659,7 +736,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let fi_old = make_file_info("old.txt", 1, 10);
         let fi_new = make_file_info("new.txt", 2, 20);
-        write_zstd_state(tmp.path(), "20260101 120000.state.zstd", &[&fi_old]);
+        write_zstd_state(tmp.path(), "20260101 120000.state.zst", &[&fi_old]);
 
         let checked = [FileCheckResult::New(fi_new)];
         let err =
@@ -669,6 +746,29 @@ mod tests {
             Some(io::ErrorKind::AlreadyExists)
         );
         assert!(!tmp.path().join("20260101 120000.state").exists());
+        assert!(!tmp.path().join("20260101 120000.modified").exists());
+        assert!(!tmp.path().join("20260101 120000.missing").exists());
+
+        let loaded = read_state(tmp.path()).unwrap().unwrap();
+        assert_eq!(loaded.files.len(), 1);
+        assert_eq!(loaded.files.get(Path::new("old.txt")), Some(&fi_old));
+    }
+
+    #[test]
+    fn write_state_rejects_same_timestamp_legacy_state_zstd_collision() {
+        let tmp = TempDir::new().unwrap();
+        let fi_old = make_file_info("old.txt", 1, 10);
+        let fi_new = make_file_info("new.txt", 2, 20);
+        write_zstd_state(tmp.path(), "20260101 120000.state.zstd", &[&fi_old]);
+
+        let checked = [FileCheckResult::New(fi_new)];
+        let err =
+            write_state_with_timestamp(tmp.path(), "20260101 120000", checked.iter()).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        assert!(!tmp.path().join("20260101 120000.state.zst").exists());
         assert!(!tmp.path().join("20260101 120000.modified").exists());
         assert!(!tmp.path().join("20260101 120000.missing").exists());
 
@@ -691,7 +791,7 @@ mod tests {
             err.downcast_ref::<io::Error>().map(io::Error::kind),
             Some(io::ErrorKind::AlreadyExists)
         );
-        assert!(!tmp.path().join("20260101 120000.state.zstd").exists());
+        assert!(!tmp.path().join("20260101 120000.state.zst").exists());
         assert!(!tmp.path().join("20260101 120000.modified").exists());
         assert!(!tmp.path().join("20260101 120000.missing").exists());
 
@@ -705,12 +805,12 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let fi_old = make_file_info("old.txt", 1, 10);
         let fi_new = make_file_info("new.txt", 2, 20);
-        write_zstd_state(tmp.path(), "20260101 120000.state.zstd", &[&fi_old]);
+        write_zstd_state(tmp.path(), "20260101 120000.state.zst", &[&fi_old]);
 
         let checked = [FileCheckResult::New(fi_new.clone())];
         write_state_with_timestamp(tmp.path(), "20260101 120001", checked.iter()).unwrap();
 
-        assert!(tmp.path().join("20260101 120001.state.zstd").is_file());
+        assert!(tmp.path().join("20260101 120001.state.zst").is_file());
         assert!(!tmp.path().join("20260101 120001.state").exists());
 
         let loaded = read_state(tmp.path()).unwrap().unwrap();
@@ -739,7 +839,7 @@ mod tests {
 
         write_state_with_timestamp(tmp.path(), "20260101 120000", checked.iter()).unwrap();
 
-        let zstd_path = tmp.path().join("20260101 120000.state.zstd");
+        let zstd_path = tmp.path().join("20260101 120000.state.zst");
         assert!(zstd_path.is_file());
         assert!(!tmp.path().join("20260101 120000.state").exists());
 
@@ -789,7 +889,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         write_state_with_timestamp(tmp.path(), "20260101 120000", std::iter::empty()).unwrap();
 
-        let zstd_path = tmp.path().join("20260101 120000.state.zstd");
+        let zstd_path = tmp.path().join("20260101 120000.state.zst");
         assert!(zstd_path.is_file());
         let raw = fs::read(&zstd_path).unwrap();
         assert!(raw.starts_with(ZSTD_MAGIC));
@@ -816,7 +916,7 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries, vec!["20260101 120000.state.zstd"]);
+        assert_eq!(entries, vec!["20260101 120000.state.zst"]);
     }
 
     #[test]
@@ -854,10 +954,7 @@ mod tests {
         .unwrap();
 
         let loaded = read_state(tmp.path()).unwrap().unwrap();
-        assert_eq!(
-            loaded.path,
-            tmp.path().join("20260101 120000_02.state.zstd")
-        );
+        assert_eq!(loaded.path, tmp.path().join("20260101 120000_02.state.zst"));
         assert_eq!(loaded.files.get(Path::new("v2.txt")), Some(&fi_2));
         assert!(!loaded.files.contains_key(Path::new("v0.txt")));
     }

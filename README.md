@@ -23,7 +23,7 @@ rusty-archive needs a directory to store the state of your digital archive in, s
 mkdir /path/to/state
 ```
 
-That's.. it. Running your first update will find all the new (to rusty-archive anyway) files and store them in a zstd-compressed timestamped file ending with .state.zstd. Existing uncompressed state files (ending with .state) can still be read automatically.
+That's.. it. Running your first update will find all the new (to rusty-archive anyway) files and store them in a zstd-compressed timestamped file ending with .state.zst. Existing uncompressed state files (ending with .state) and .state.zstd files can still be read automatically.
 
 ### Update the state of your digital archive
 
@@ -31,7 +31,7 @@ That's.. it. Running your first update will find all the new (to rusty-archive a
 rusty-archive update /path/to/state /path/to/your/archive
 ```
 
-This will walk through your archive and detect any new, modified or missing files. If `--read-all-files` is not given, it will try to avoid reading all files by comparing modification time and size to the previous value. If any files are missing or modified, rusty-archive will create a .missing / .modified file alongside the .state.zstd file.
+This will walk through your archive and detect any new, modified or missing files. If `--read-all-files` is not given, it will try to avoid reading all files by comparing modification time and size to the previous value. If any files are missing or modified, rusty-archive will create a .missing / .modified file alongside the .state.zst file.
 
 The update command can take additional arguments to — for example — exclude files, set `--threads`, or adjust output with `--quiet` / `--verbose`. Common options can be passed before or after the subcommand; run `rusty-archive update --help` to get a list including descriptions.
 
