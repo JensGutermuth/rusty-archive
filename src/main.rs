@@ -16,10 +16,7 @@ use std::sync::mpsc;
 use std::time::{Instant, SystemTime};
 use walkdir::WalkDir;
 
-#[macro_use]
-extern crate lazy_static;
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<()> {
     let opts = commandline_options().run();
 
     let (state_dir, directory, read_all_files) = match &opts.cmd {
