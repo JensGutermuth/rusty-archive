@@ -66,36 +66,26 @@ fn create_archive_state(root: &Path, archive_files: &[(&str, &[u8])]) -> (PathBu
     (state_dir, archive_dir)
 }
 
-fn compress_state_to_zstd(state_dir: &Path, target_file_name: Option<&str>) -> PathBuf {
-    let plain_path = fs::read_dir(state_dir)
+const ZSTD_MAGIC: &[u8] = &[0x28, 0xB5, 0x2F, 0xFD];
+
+fn find_state_files(state_dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(state_dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .find(|path| {
+        .filter(|path| {
             path.is_file()
                 && path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".state"))
+                    .is_some_and(|n| n.ends_with(".state") || n.ends_with(".state.zstd"))
         })
-        .expect("expected a .state file in state_dir");
-
-    let raw = fs::read(&plain_path).unwrap();
-    let compressed = zstd::stream::encode_all(raw.as_slice(), 0).unwrap();
-
-    let zstd_path = match target_file_name {
-        Some(name) => state_dir.join(name),
-        None => {
-            let name = plain_path.file_name().unwrap().to_str().unwrap();
-            state_dir.join(format!("{name}.zstd"))
-        }
-    };
-    fs::write(&zstd_path, compressed).unwrap();
-    fs::remove_file(&plain_path).unwrap();
-    zstd_path
+        .collect();
+    files.sort();
+    files
 }
 
 #[test]
-fn verify_reads_zstd_state_file() {
+fn update_writes_zstd_state_and_verify_reads_it() {
     let tmp = TempDir::new("verify-zstd");
     let (state_dir, archive_dir) = create_archive_state(
         &tmp.path,
@@ -104,7 +94,25 @@ fn verify_reads_zstd_state_file() {
             ("nested/beta.bin", b"beta-data"),
         ],
     );
-    compress_state_to_zstd(&state_dir, None);
+
+    let state_files = find_state_files(&state_dir);
+    assert_eq!(state_files.len(), 1);
+    let state_path = &state_files[0];
+    assert!(
+        state_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".state.zstd")),
+        "expected .state.zstd file, got {:?}",
+        state_path
+    );
+    let raw = fs::read(state_path).unwrap();
+    assert!(raw.starts_with(ZSTD_MAGIC));
+    let decompressed = zstd::stream::decode_all(raw.as_slice()).unwrap();
+    let text = String::from_utf8(decompressed).unwrap();
+    assert!(text.contains("alpha.txt"), "text:\n{}", text);
+    let expected_nested = format!("nested{}beta.bin", std::path::MAIN_SEPARATOR);
+    assert!(text.contains(&expected_nested), "text:\n{}", text);
 
     let output = run_cli(&[
         "verify",
@@ -152,7 +160,8 @@ fn update_reads_zstd_state_file_and_skips_unchanged() {
         &[("one.txt", b"first-file"), ("sub/two.txt", b"second-file")],
     );
     // Use an older timestamp to avoid same-second filename collision with the next update.
-    compress_state_to_zstd(&state_dir, Some("20200101 000000.state.zstd"));
+    let initial_state = find_state_files(&state_dir).into_iter().next().unwrap();
+    fs::rename(&initial_state, state_dir.join("20200101 000000.state.zstd")).unwrap();
 
     let output = run_cli(&[
         "update",
@@ -173,6 +182,129 @@ fn update_reads_zstd_state_file_and_skips_unchanged() {
     );
     assert!(stdout.contains("└ 0 files read"), "stdout:\n{}", stdout);
     assert!(stdout.contains("2 files unchanged"), "stdout:\n{}", stdout);
+
+    let state_files = find_state_files(&state_dir);
+    assert_eq!(state_files.len(), 2);
+    assert!(state_files.iter().all(|path| {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".state.zstd"))
+    }));
+}
+
+#[test]
+fn update_writes_plain_modified_and_missing_alongside_zstd_state() {
+    let tmp = TempDir::new("update-reports-zstd");
+    let (state_dir, archive_dir) = create_archive_state(
+        &tmp.path,
+        &[
+            ("keep.txt", b"keep-data"),
+            ("modify.txt", b"initial"),
+            ("delete.txt", b"gone-soon"),
+        ],
+    );
+    let initial_state = find_state_files(&state_dir).into_iter().next().unwrap();
+    let old_state = state_dir.join("20200101 000000.state.zstd");
+    fs::rename(&initial_state, &old_state).unwrap();
+
+    write_file(&archive_dir, "modify.txt", b"modified-content-longer");
+    fs::remove_file(archive_dir.join("delete.txt")).unwrap();
+    write_file(&archive_dir, "added.txt", b"brand-new");
+
+    let output = run_cli(&[
+        "update",
+        state_dir.to_str().unwrap(),
+        archive_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        output.status.success(),
+        "update failed: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let state_files = find_state_files(&state_dir);
+    assert_eq!(state_files.len(), 2);
+    let new_state = state_files
+        .into_iter()
+        .find(|p| p != &old_state)
+        .expect("expected a new state file");
+    let new_name = new_state.file_name().unwrap().to_str().unwrap();
+    let timestamp = new_name
+        .strip_suffix(".state.zstd")
+        .expect("expected new state file to end with .state.zstd");
+
+    let raw_state = fs::read(&new_state).unwrap();
+    assert!(raw_state.starts_with(ZSTD_MAGIC));
+    let state_text =
+        String::from_utf8(zstd::stream::decode_all(raw_state.as_slice()).unwrap()).unwrap();
+    assert!(state_text.contains("keep.txt"));
+    assert!(state_text.contains("modify.txt"));
+    assert!(state_text.contains("added.txt"));
+    assert!(!state_text.contains("delete.txt"));
+
+    let modified_bytes = fs::read(state_dir.join(format!("{timestamp}.modified"))).unwrap();
+    assert!(!modified_bytes.starts_with(ZSTD_MAGIC));
+    let modified_text = String::from_utf8(modified_bytes).unwrap();
+    assert!(modified_text.contains("modify.txt"));
+
+    let missing_bytes = fs::read(state_dir.join(format!("{timestamp}.missing"))).unwrap();
+    assert!(!missing_bytes.starts_with(ZSTD_MAGIC));
+    let missing_text = String::from_utf8(missing_bytes).unwrap();
+    assert!(missing_text.contains("delete.txt"));
+}
+
+#[test]
+fn verify_and_update_read_legacy_plain_state_files() {
+    let tmp = TempDir::new("legacy-plain");
+    let (state_dir, archive_dir) = create_archive_state(
+        &tmp.path,
+        &[("one.txt", b"first-file"), ("sub/two.txt", b"second-file")],
+    );
+
+    let zstd_state = find_state_files(&state_dir).into_iter().next().unwrap();
+    let compressed = fs::read(&zstd_state).unwrap();
+    let plain = zstd::stream::decode_all(compressed.as_slice()).unwrap();
+    fs::write(state_dir.join("20200101 000000.state"), plain).unwrap();
+    fs::remove_file(&zstd_state).unwrap();
+
+    let verify_out = run_cli(&[
+        "verify",
+        state_dir.to_str().unwrap(),
+        archive_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        verify_out.status.success(),
+        "verify failed: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&verify_out.stdout),
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+    let verify_stdout = String::from_utf8_lossy(&verify_out.stdout);
+    assert!(verify_stdout.contains("loaded previous states of 2 files"));
+
+    let update_out = run_cli(&[
+        "update",
+        state_dir.to_str().unwrap(),
+        archive_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        update_out.status.success(),
+        "update failed: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&update_out.stdout),
+        String::from_utf8_lossy(&update_out.stderr)
+    );
+    let update_stdout = String::from_utf8_lossy(&update_out.stdout);
+    assert!(update_stdout.contains("loaded previous states of 2 files"));
+    assert!(update_stdout.contains("└ 0 files read"));
+    assert!(update_stdout.contains("2 files unchanged"));
+
+    let state_files = find_state_files(&state_dir);
+    assert_eq!(state_files.len(), 2);
+    assert!(state_files.iter().any(|path| {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".state.zstd"))
+    }));
 }
 
 #[test]
