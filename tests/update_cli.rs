@@ -24,9 +24,9 @@ fn find_state_files(state_dir: &Path) -> Vec<PathBuf> {
         .map(|e| e.unwrap().path())
         .filter(|p| {
             p.is_file()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".state") || n.ends_with(".state.zstd"))
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.ends_with(".state") || n.ends_with(".state.zst") || n.ends_with(".state.zstd")
+                })
         })
         .collect();
     files.sort();
@@ -34,7 +34,7 @@ fn find_state_files(state_dir: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
-fn initial_update_creates_state_zstd_without_modified_or_missing() {
+fn initial_update_creates_state_zst_without_modified_or_missing() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");
     let archive_dir = tmp.path().join("archive");
@@ -74,7 +74,7 @@ fn initial_update_creates_state_zstd_without_modified_or_missing() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(entries.len(), 1);
-    assert!(entries[0].ends_with(".state.zstd"));
+    assert!(entries[0].ends_with(".state.zst"));
 }
 
 #[test]
@@ -149,7 +149,7 @@ fn update_detects_modified_missing_moved_and_duplicate_reclassification_consiste
         .success()
     );
     let first_state = find_state_files(&state_dir).into_iter().next().unwrap();
-    let old_state = state_dir.join("20200101 000000.state.zstd");
+    let old_state = state_dir.join("20200101 000000.state.zst");
     fs::rename(&first_state, &old_state).unwrap();
 
     // Mutate archive:
@@ -199,7 +199,7 @@ fn update_detects_modified_missing_moved_and_duplicate_reclassification_consiste
         .unwrap()
         .to_str()
         .unwrap()
-        .strip_suffix(".state.zstd")
+        .strip_suffix(".state.zst")
         .unwrap();
 
     let modified_report = fs::read_to_string(state_dir.join(format!("{stem}.modified"))).unwrap();
