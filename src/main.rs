@@ -145,7 +145,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     checked_files.extend(
         old_states_by_filename
             .into_values()
-            .into_iter()
             .map(FileCheckResult::Missing),
     );
     checked_files.extend(

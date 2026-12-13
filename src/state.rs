@@ -3,11 +3,11 @@ use crate::file_info::FileInfo;
 
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-use std::fs::{remove_file, File};
+use std::fs::{File, remove_file};
 use std::io::{self, BufRead, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use time::OffsetDateTime;
-use time_tz::OffsetDateTimeExt;
+use time_tz::ToTimezone;
 use walkdir::WalkDir;
 
 pub fn read_state(state_dir: &Path) -> Result<HashMap<PathBuf, FileInfo>> {
@@ -18,8 +18,7 @@ pub fn read_state(state_dir: &Path) -> Result<HashMap<PathBuf, FileInfo>> {
         .collect::<Result<Vec<_>, _>>()
         .with_context(|| format!("Unable to list files in state directory {:?}", state_dir))?
         .into_iter()
-        .filter(|f| f.file_name().to_string_lossy().ends_with(".state"))
-        .last();
+        .rfind(|f| f.file_name().to_string_lossy().ends_with(".state"));
     if let Some(state_path) = state_path {
         BufReader::new(File::open(state_path.path())?)
             .lines()
@@ -44,7 +43,8 @@ pub fn write_state<'a>(
     let system_tz = time_tz::system::get_timezone().expect("Failed to find system timezone");
     let now = OffsetDateTime::now_utc().to_timezone(system_tz);
     let format =
-        time::format_description::parse("[year][month][day] [hour][minute][second]").unwrap();
+        time::format_description::parse_borrowed::<3>("[year][month][day] [hour][minute][second]")
+            .unwrap();
     let mut state_f = BufWriter::with_capacity(
         1024 * 1024,
         File::options()

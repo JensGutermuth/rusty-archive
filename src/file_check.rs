@@ -89,7 +89,7 @@ fn hash_file(base_path: &Path, file: &Path) -> Result<FileInfo, io::Error> {
         let file_digest = hasher.finalize();
         Ok(FileInfo {
             rel_path: file.strip_prefix(base_path).unwrap().to_path_buf(),
-            sha256_digest: file_digest.try_into().expect("wrong length"),
+            sha256_digest: file_digest.into(),
             mtime: file.metadata()?.modified()?,
             len: total_bytes_read as u64,
             fully_read: SystemTime::now(),
