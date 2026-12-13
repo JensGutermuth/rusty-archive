@@ -1,5 +1,7 @@
 use bpaf::Bpaf;
 use regex::Regex;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
 
 fn regex(arg: String) -> Result<Regex, regex::Error> {
     Regex::new(&arg)
@@ -14,12 +16,12 @@ pub enum Cmd {
         read_all_files: bool,
 
         /// directory to store the state in
-        #[bpaf(positional::<String>("STATE_DIR"))]
-        state_dir: String,
+        #[bpaf(positional::<PathBuf>("STATE_DIR"))]
+        state_dir: PathBuf,
 
         /// directory to search for files in [default: current directory]
-        #[bpaf(positional::<String>("DIRECTORY"))]
-        directory: Option<String>,
+        #[bpaf(positional::<PathBuf>("DIRECTORY"))]
+        directory: Option<PathBuf>,
     },
 
     /// Verify files based on archive state
@@ -35,12 +37,12 @@ pub enum Cmd {
         delete_found: bool,
 
         /// directory to store the state in
-        #[bpaf(positional::<String>("STATE_DIR"))]
-        state_dir: String,
+        #[bpaf(positional::<PathBuf>("STATE_DIR"))]
+        state_dir: PathBuf,
 
         /// directory to search for files in [default: current directory]
-        #[bpaf(positional::<String>("DIRECTORY"))]
-        directory: Option<String>,
+        #[bpaf(positional::<PathBuf>("DIRECTORY"))]
+        directory: Option<PathBuf>,
     },
 }
 
@@ -54,7 +56,7 @@ pub struct CommandlineOptions {
     /// for reading from SSDs. Increasing this when reading
     /// from HDDs will most likely hurt performance fairly badly.
     #[bpaf(short, long, argument("THREADS"))]
-    pub threads: Option<usize>,
+    pub threads: Option<NonZeroUsize>,
 
     /// Exclude directories matching this regular expression
     ///
@@ -76,4 +78,20 @@ pub struct CommandlineOptions {
 
     #[bpaf(external)]
     pub cmd: Cmd,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_cli_invariants() {
+        commandline_options().check_invariants(false);
+    }
+
+    #[test]
+    fn rejects_zero_threads() {
+        let res = commandline_options().run_inner(&["--threads", "0", "update", "state"]);
+        assert!(res.is_err());
+    }
 }

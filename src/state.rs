@@ -361,7 +361,7 @@ fn write_state_with_timestamp<'a>(
 
     for file in checked_files {
         match file {
-            FileCheckResult::New(fi) | FileCheckResult::Unmodifed(fi) => {
+            FileCheckResult::New(fi) | FileCheckResult::Unmodified(fi) => {
                 fi.write(&mut state_f).with_context(|| {
                     format!("Failed to write state entry to {:?}", state_tmp_path)
                 })?;
@@ -717,7 +717,7 @@ mod tests {
 
         let checked = [
             FileCheckResult::New(fi_new.clone()),
-            FileCheckResult::Unmodifed(fi_unchanged.clone()),
+            FileCheckResult::Unmodified(fi_unchanged.clone()),
             FileCheckResult::Modified(FileCheckResultModified {
                 previous: fi_mod_prev.clone(),
                 current: fi_mod_curr.clone(),
@@ -795,7 +795,7 @@ mod tests {
         let fi_unchanged = make_file_info("unchanged.txt", 2, 20);
         let checked = [
             FileCheckResult::New(fi_new),
-            FileCheckResult::Unmodifed(fi_unchanged),
+            FileCheckResult::Unmodified(fi_unchanged),
         ];
 
         write_state_with_timestamp(tmp.path(), "20260101 120000", checked.iter()).unwrap();
