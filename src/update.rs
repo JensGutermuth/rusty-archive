@@ -18,7 +18,9 @@ pub fn deduplicate_checked_files(checked_files: Vec<FileCheckResult>) -> UpdateD
         .filter_map(|f| match f {
             FileCheckResult::New(fi) | FileCheckResult::Unmodified(fi) => Some(fi.sha256_digest),
             FileCheckResult::Modified(fi_mod) => Some(fi_mod.current.sha256_digest),
-            FileCheckResult::Missing(_) => None,
+            FileCheckResult::Missing(_)
+            | FileCheckResult::NewUnhashed(_)
+            | FileCheckResult::ModifiedUnhashed(_) => None,
         })
         .collect::<HashSet<_>>();
 
@@ -79,7 +81,7 @@ mod tests {
     use super::*;
     use crate::file_check::FileCheckResultModified;
     use crate::file_info::FileInfo;
-    use crate::scanner::{ScanOptions, scan};
+    use crate::scanner::{ScanMode, ScanOptions, scan};
     use crate::state::read_state;
     use std::collections::HashMap;
     use std::fs;
@@ -142,7 +144,9 @@ mod tests {
             ScanOptions {
                 base_path: &archive_dir,
                 num_threads: 1,
-                read_all_files: false,
+                mode: ScanMode::Update {
+                    read_all_files: false,
+                },
                 exclude_directory: &[],
                 exclude_file: &[],
                 exclude_path: &[],
@@ -161,7 +165,9 @@ mod tests {
             ScanOptions {
                 base_path: &archive_dir,
                 num_threads: 1,
-                read_all_files: false,
+                mode: ScanMode::Update {
+                    read_all_files: false,
+                },
                 exclude_directory: &[],
                 exclude_file: &[],
                 exclude_path: &[],
@@ -179,7 +185,9 @@ mod tests {
             ScanOptions {
                 base_path: &archive_dir,
                 num_threads: 1,
-                read_all_files: true,
+                mode: ScanMode::Update {
+                    read_all_files: true,
+                },
                 exclude_directory: &[],
                 exclude_file: &[],
                 exclude_path: &[],

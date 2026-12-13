@@ -33,9 +33,11 @@ fn unarchived_rel_path<'a>(
         FileCheckResult::New(fi) => {
             (!archive_sha256_digests.contains(&fi.sha256_digest)).then_some(fi.rel_path.as_path())
         }
+        FileCheckResult::NewUnhashed(rel_path) => Some(rel_path.as_path()),
         FileCheckResult::Modified(fi_mod) => (!archive_sha256_digests
             .contains(&fi_mod.current.sha256_digest))
         .then_some(fi_mod.current.rel_path.as_path()),
+        FileCheckResult::ModifiedUnhashed(fi) => Some(fi.rel_path.as_path()),
         FileCheckResult::Unmodified(_) | FileCheckResult::Missing(_) => None,
     }
 }
@@ -43,21 +45,20 @@ fn unarchived_rel_path<'a>(
 /// Returns the checked files on disk confirmed to exist in the archive.
 fn files_found_in_archive<'a>(
     checked_files: &'a [FileCheckResult],
-    archive_sha256_digests: &HashSet<[u8; 32]>,
-    only_presence: bool,
+    archive_sha256_digests: Option<&HashSet<[u8; 32]>>,
 ) -> Vec<&'a FileInfo> {
     checked_files
         .iter()
         .filter_map(|result| match result {
             FileCheckResult::Unmodified(fi) => Some(fi),
-            FileCheckResult::New(fi) if only_presence => archive_sha256_digests
-                .contains(&fi.sha256_digest)
+            FileCheckResult::New(fi) => archive_sha256_digests
+                .is_some_and(|digests| digests.contains(&fi.sha256_digest))
                 .then_some(fi),
-            FileCheckResult::Modified(fi_mod) if only_presence => archive_sha256_digests
-                .contains(&fi_mod.current.sha256_digest)
+            FileCheckResult::Modified(fi_mod) => archive_sha256_digests
+                .is_some_and(|digests| digests.contains(&fi_mod.current.sha256_digest))
                 .then_some(&fi_mod.current),
-            FileCheckResult::New(_)
-            | FileCheckResult::Modified(_)
+            FileCheckResult::NewUnhashed(_)
+            | FileCheckResult::ModifiedUnhashed(_)
             | FileCheckResult::Missing(_) => None,
         })
         .collect()
@@ -67,32 +68,34 @@ pub fn evaluate_verify<'a>(
     checked_files: &'a [FileCheckResult],
     options: VerifyOptions,
 ) -> VerifyReport<'a> {
-    let archive_sha256_digests = checked_files
-        .iter()
-        .filter_map(|f| match f {
-            FileCheckResult::Unmodified(fi) | FileCheckResult::Missing(fi) => {
-                Some(fi.sha256_digest)
-            }
-            FileCheckResult::Modified(fi_mod) => Some(fi_mod.previous.sha256_digest),
-            FileCheckResult::New(_) => None,
-        })
-        .collect::<HashSet<_>>();
+    // Only allocate and populate the full digest set when --only-presence needs content lookup.
+    let archive_sha256_digests = options.only_presence.then(|| {
+        checked_files
+            .iter()
+            .filter_map(|f| match f {
+                FileCheckResult::Unmodified(fi)
+                | FileCheckResult::Missing(fi)
+                | FileCheckResult::ModifiedUnhashed(fi) => Some(fi.sha256_digest),
+                FileCheckResult::Modified(fi_mod) => Some(fi_mod.previous.sha256_digest),
+                FileCheckResult::New(_) | FileCheckResult::NewUnhashed(_) => None,
+            })
+            .collect::<HashSet<_>>()
+    });
 
     let found_in_archive = if options.delete_found {
-        files_found_in_archive(
-            checked_files,
-            &archive_sha256_digests,
-            options.only_presence,
-        )
+        files_found_in_archive(checked_files, archive_sha256_digests.as_ref())
     } else {
         Vec::new()
     };
 
     match (options.ignore_missing, options.only_presence) {
         (true, true) => {
+            let digests = archive_sha256_digests
+                .as_ref()
+                .expect("digests built when only_presence is true");
             let not_in_archive: Vec<&Path> = checked_files
                 .iter()
-                .filter_map(|f| unarchived_rel_path(f, &archive_sha256_digests))
+                .filter_map(|f| unarchived_rel_path(f, digests))
                 .collect();
             let not_present_count = not_in_archive.len();
             VerifyReport {
@@ -112,12 +115,13 @@ pub fn evaluate_verify<'a>(
                 .iter()
                 .filter_map(|f| match f {
                     FileCheckResult::Modified(fi_mod) => Some(fi_mod.current.rel_path.as_path()),
+                    FileCheckResult::ModifiedUnhashed(fi) => Some(fi.rel_path.as_path()),
                     _ => None,
                 })
                 .collect();
             let new_count = checked_files
                 .iter()
-                .filter(|f| matches!(f, FileCheckResult::New(_)))
+                .filter(|f| matches!(f, FileCheckResult::New(_) | FileCheckResult::NewUnhashed(_)))
                 .count();
             let missing_or_modified_count = modified.len();
             VerifyReport {
@@ -133,11 +137,12 @@ pub fn evaluate_verify<'a>(
             }
         }
         (false, true) => {
+            let digests = archive_sha256_digests.expect("digests built when only_presence is true");
             let not_present_count = checked_files
                 .iter()
-                .filter(|f| unarchived_rel_path(f, &archive_sha256_digests).is_some())
+                .filter(|f| unarchived_rel_path(f, &digests).is_some())
                 .count();
-            let mut missing_sha256 = archive_sha256_digests;
+            let mut missing_sha256 = digests;
             for file in checked_files {
                 match file {
                     FileCheckResult::New(fi) | FileCheckResult::Unmodified(fi) => {
@@ -146,7 +151,9 @@ pub fn evaluate_verify<'a>(
                     FileCheckResult::Modified(fi_mod) => {
                         missing_sha256.remove(&fi_mod.current.sha256_digest);
                     }
-                    FileCheckResult::Missing(_) => {}
+                    FileCheckResult::NewUnhashed(_)
+                    | FileCheckResult::ModifiedUnhashed(_)
+                    | FileCheckResult::Missing(_) => {}
                 }
             }
             let missing_archive_digests_count = missing_sha256.len();
@@ -168,13 +175,15 @@ pub fn evaluate_verify<'a>(
                 .filter(|f| {
                     matches!(
                         f,
-                        FileCheckResult::Missing(_) | FileCheckResult::Modified(_)
+                        FileCheckResult::Missing(_)
+                            | FileCheckResult::Modified(_)
+                            | FileCheckResult::ModifiedUnhashed(_)
                     )
                 })
                 .count();
             let new_count = checked_files
                 .iter()
-                .filter(|f| matches!(f, FileCheckResult::New(_)))
+                .filter(|f| matches!(f, FileCheckResult::New(_) | FileCheckResult::NewUnhashed(_)))
                 .count();
             VerifyReport {
                 found_in_archive,
@@ -564,5 +573,37 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("file changed after verification"));
         assert_eq!(fs::read(&full_path).unwrap(), b"modified-after-hash");
+    }
+
+    #[test]
+    fn evaluate_verify_handles_unhashed_variants_across_modes() {
+        let archive_fi = dummy_file_info("size_diff.txt", b"old-bytes");
+        let checked = vec![
+            FileCheckResult::ModifiedUnhashed(archive_fi.clone()),
+            FileCheckResult::NewUnhashed(PathBuf::from("extra.txt")),
+        ];
+
+        let strict_report = evaluate_verify(
+            &checked,
+            VerifyOptions {
+                ignore_missing: true,
+                only_presence: false,
+                delete_found: true,
+            },
+        );
+        assert!(strict_report.found_in_archive.is_empty());
+        assert_eq!(strict_report.modified, vec![Path::new("size_diff.txt")]);
+        assert_eq!(strict_report.new_count, 1);
+
+        let presence_report = evaluate_verify(
+            &checked,
+            VerifyOptions {
+                ignore_missing: false,
+                only_presence: true,
+                delete_found: false,
+            },
+        );
+        assert_eq!(presence_report.not_present_count, 2);
+        assert_eq!(presence_report.missing_archive_digests_count, 1);
     }
 }

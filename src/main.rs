@@ -1,7 +1,7 @@
 use anyhow::{Result, bail};
 use rusty_archive::cli::{self, commandline_options};
 use rusty_archive::file_check::FileCheckResult;
-use rusty_archive::scanner::{ScanOptions, scan};
+use rusty_archive::scanner::{ScanMode, ScanOptions, scan};
 use rusty_archive::state::{local_utc_offset, read_state};
 use rusty_archive::update::run_update;
 use rusty_archive::verify::{VerifyOptions, run_verify};
@@ -14,19 +14,31 @@ fn main() -> Result<()> {
     let utc_offset = local_utc_offset();
     let opts = commandline_options().run();
 
-    let (state_dir, directory, read_all_files) = match &opts.cmd {
+    let (state_dir, directory, mode) = match &opts.cmd {
         cli::Cmd::Update {
             state_dir,
             directory,
             read_all_files,
-        } => (state_dir.as_path(), directory.as_deref(), *read_all_files),
+        } => (
+            state_dir.as_path(),
+            directory.as_deref(),
+            ScanMode::Update {
+                read_all_files: *read_all_files,
+            },
+        ),
         cli::Cmd::Verify {
             ignore_missing: _,
             state_dir,
             directory,
-            only_presence: _,
+            only_presence,
             delete_found: _,
-        } => (state_dir.as_path(), directory.as_deref(), true),
+        } => (
+            state_dir.as_path(),
+            directory.as_deref(),
+            ScanMode::Verify {
+                only_presence: *only_presence,
+            },
+        ),
     };
 
     let num_threads = opts.threads.map_or(1, NonZeroUsize::get);
@@ -57,7 +69,7 @@ fn main() -> Result<()> {
         ScanOptions {
             base_path,
             num_threads,
-            read_all_files,
+            mode,
             exclude_directory: &opts.exclude_directory,
             exclude_file: &opts.exclude_file,
             exclude_path: &opts.exclude_path,
@@ -69,7 +81,10 @@ fn main() -> Result<()> {
             FileCheckResult::Modified(fi_mod) => {
                 println!("M {}", fi_mod.current.rel_path.display());
             }
-            FileCheckResult::Missing(_) => {}
+            FileCheckResult::ModifiedUnhashed(fi) => {
+                println!("M {}", fi.rel_path.display());
+            }
+            FileCheckResult::Missing(_) | FileCheckResult::NewUnhashed(_) => {}
         },
     )?;
 

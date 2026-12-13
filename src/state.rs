@@ -375,6 +375,18 @@ fn write_state_with_timestamp<'a>(
             FileCheckResult::Missing(fi) => {
                 missing_writer.write_entry(fi)?;
             }
+            FileCheckResult::NewUnhashed(rel) => {
+                bail!(
+                    "unexpected unhashed new entry while writing state: {:?}",
+                    rel
+                );
+            }
+            FileCheckResult::ModifiedUnhashed(fi) => {
+                bail!(
+                    "unexpected unhashed modified entry while writing state: {:?}",
+                    fi.rel_path
+                );
+            }
         }
     }
 
