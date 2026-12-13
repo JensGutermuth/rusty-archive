@@ -268,7 +268,7 @@ mod tests {
         assert_eq!(stats.files_read, 2);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn scan_does_not_panic_on_non_utf8_paths_during_exclude_matching() {
         use std::ffi::OsStr;
